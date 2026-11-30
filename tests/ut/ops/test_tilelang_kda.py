@@ -138,3 +138,52 @@ def test_cache_layout_selects_record_addressing(tilelang_kda):
 def test_projection_weights_must_be_bf16(tilelang_kda):
     with pytest.raises(ValueError, match="BF16 projection weights"):
         tilelang_kda.WholeKDA(make_layer(with_output=False, dtype=torch.int8), fuse_output=False)
+
+
+def test_multikernel_uses_packed_gates_for_multiple_requests(tilelang_kda, monkeypatch):
+    monkeypatch.setattr(torch.version, "cann", "9.3.0")
+    fused = tilelang_kda.WholeKDA(make_layer(with_output=False), fuse_output=False)
+    assert not hasattr(fused, "win")
+    kernel = Mock()
+    compile_middle = Mock(return_value=kernel)
+    monkeypatch.setattr(tilelang_kda, "compile_middle", compile_middle)
+    monkeypatch.setattr(
+        torch.nn.functional,
+        "linear",
+        lambda value, weight: value.new_empty((value.shape[0], weight.shape[0])),
+    )
+    hidden = torch.zeros(12, 4096, dtype=torch.bfloat16)
+    metadata = torch.ones(3, 2, dtype=torch.int32)
+    workspace = fused.allocate(hidden, fuse_output=False)
+
+    fused(hidden, metadata, workspace)
+
+    assert compile_middle.call_args.args[4] is False
+    gate_f, gate_g = kernel.call_args.args[1:3]
+    assert gate_f.shape == gate_g.shape == (12, 64 * 128)
+    assert gate_f.data_ptr() == workspace[-2].data_ptr()
+    assert gate_g.data_ptr() == workspace[-1].data_ptr()
+
+    large_hidden = torch.zeros(42, 4096, dtype=torch.bfloat16)
+    large_workspace = fused.allocate(large_hidden, fuse_output=False)
+    fused(hidden, metadata, large_workspace)
+    args = kernel.call_args.args
+    assert args[0].shape == (64, 24896)
+    assert args[10].shape == (12, 64 * 128)
+    assert args[0].data_ptr() == large_workspace[0].data_ptr()
+    assert args[10].data_ptr() == large_workspace[1].data_ptr()
+
+
+def test_middle_uses_inline_gates_only_for_one_request(tilelang_kda, monkeypatch):
+    jit = ModuleType("tilelang.jit")
+    kernel_module = ModuleType("tilelang.jit.kernel")
+    kernel_module.JITKernel = Mock()
+    monkeypatch.setitem(sys.modules, "tilelang.jit", jit)
+    monkeypatch.setitem(sys.modules, "tilelang.jit.kernel", kernel_module)
+    tilelang_kda.compile_middle.cache_clear()
+    layout = (8, 8, 8192, 768, 1536)
+
+    tilelang_kda.compile_middle(1e-5, -5.0, layout, 96, False, False, True)
+    tilelang_kda.compile_middle(1e-5, -5.0, layout, 6, True, False, True)
+
+    assert [call.kwargs["batch_gates"] for call in tilelang_kda.small_batch_program.call_args_list] == [True, False]

@@ -311,7 +311,7 @@ def compile_middle(eps, lower_bound, layout, m, single, simd, compact_records):
         compact_records=compact_records,
     )
     middle = simd_middle_program if simd else small_batch_program
-    program = middle(cfg, page_layout=layout, batch_gates=False, fast_math=True)
+    program = middle(cfg, page_layout=layout, batch_gates=not single, fast_math=True)
     return JITKernel(program, target="ascend", execution_backend="cython")
 
 
@@ -378,19 +378,20 @@ class WholeKDA:
             return torch_npu.npu_format_cast(module.weight, 2).contiguous()
 
         values = {
-            "win": pack_weight(weight(layer.in_proj_qkvbfg_a), 0, 0),
             "wf": weight(layer.f_b_proj).reshape(32, 256, 128),
             "wg": weight(layer.g_b_proj).reshape(32, 256, 128),
             "a": layer.A_log.reshape(64).float().contiguous(),
             "dt": layer.dt_bias.reshape(64, 128).float().contiguous(),
             "nw": layer.o_norm.weight.reshape(128).bfloat16().contiguous(),
         }
-        if self.fuse_output:
-            values["wo"] = pack_weight(weight(layer.o_proj), 0, 0)
         if self.multikernel:
             values["input_weight"] = weight(layer.in_proj_qkvbfg_a)
             if self.fuse_output:
                 values["output_weight"] = weight(layer.o_proj)
+        else:
+            values["win"] = pack_weight(weight(layer.in_proj_qkvbfg_a), 0, 0)
+            if self.fuse_output:
+                values["wo"] = pack_weight(weight(layer.o_proj), 0, 0)
         if getattr(layer, "_merged_conv_weight", None) is not None:
             values["cw"] = layer._merged_conv_weight.reshape(4, 3, 64, 128).permute(2, 1, 0, 3).contiguous()
         else:
@@ -424,11 +425,21 @@ class WholeKDA:
         rows = x.shape[0]
         p, y = buffers[:2]
         p[:rows].copy_(torch.nn.functional.linear(x, self.input_weight))
+        wf, wg = self.wf, self.wg
+        if batch > 1:
+            gate_offset = 3 * 64 * 128 + 64
+            gf, gg = buffers[-2:]
+            wf = gf[:rows].view(rows, 64 * 128)
+            wg = gg[:rows].view(rows, 64 * 128)
+            wf.copy_(torch.nn.functional.linear(p[:rows, gate_offset : gate_offset + 128], self.wf.view(64 * 128, 128)))
+            wg.copy_(
+                torch.nn.functional.linear(p[:rows, gate_offset + 128 : gate_offset + 256], self.wg.view(64 * 128, 128))
+            )
         kernel = compile_middle(*self.config, m, batch == 1, batch >= 10, self.compact_records)
         kernel(
             p,
-            self.wf,
-            self.wg,
+            wf,
+            wg,
             self.cw,
             self.conv,
             self.state,
@@ -458,6 +469,12 @@ class WholeKDA:
             raise ValueError("Expected contiguous int32 metadata")
         buffers = self.allocate(x, self.fuse_output) if workspace is None else workspace
         gate_shape = ((rows + 31) // 32 * 32, 64, 128)
+        if workspace is not None and len(buffers) == (5 if self.fuse_output else 4):
+            padded_rows = (rows + 63) // 64 * 64
+            p, y = buffers[:2]
+            out = (buffers[2][:padded_rows],) if self.fuse_output else ()
+            gf, gg = buffers[-2:]
+            buffers = (p[:padded_rows], y[:rows], *out, gf[: gate_shape[0]], gg[: gate_shape[0]])
         batch = rows // 6
         m = (rows + 15) // 16 * 16 if batch <= 50 else 64
         if self.multikernel:

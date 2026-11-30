@@ -218,6 +218,27 @@ def test_whole_kda_metadata_reuses_graph_buffer_and_zeroes_padding():
     assert actual.whole_kda.tolist() == [[5, 7], [5, 7], [1, 3]]
 
 
+def test_whole_kda_capture_disables_dummy_state_commits(monkeypatch):
+    builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
+    whole_kda = torch.tensor([[0, 0], [0, 0], [1, 1]], dtype=torch.int32)
+    metadata = SimpleNamespace(whole_kda=whole_kda)
+    parent_build = Mock(return_value=metadata)
+    monkeypatch.setattr(
+        KimiK3KDAMetadataBuilder,
+        "build_for_cudagraph_capture",
+        lambda self, common: parent_build(common),
+        raising=False,
+    )
+
+    actual = builder.build_for_cudagraph_capture(SimpleNamespace())
+
+    assert actual is metadata
+    assert actual.whole_kda.data_ptr() == whole_kda.data_ptr()
+    assert actual.whole_kda.tolist() == [[0, 0], [0, 0], [0, 0]]
+    whole_kda[2].copy_(torch.tensor([2, 3]))
+    assert actual.whole_kda[2].tolist() == [2, 3]
+
+
 @pytest.mark.parametrize(
     "batch,count,state_capacity,capture_capacity",
     [

@@ -656,7 +656,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         rows = hidden_states.size(0)
         workspace = self._whole_kda_workspaces.get(rows)
         if workspace is None:
-            workspace = self._whole_kda.allocate(hidden_states, fuse_output=False)
+            # Capture sizes descend, so smaller graphs can share the first allocation.
+            larger = [cached_rows for cached_rows in self._whole_kda_workspaces if cached_rows > rows]
+            if larger:
+                workspace = self._whole_kda_workspaces[min(larger)]
+            else:
+                workspace = self._whole_kda.allocate(hidden_states, fuse_output=False)
             self._whole_kda_workspaces[rows] = workspace
         wait_for_kv_layer_from_connector(self.prefix)
         record_attention_compute_start()

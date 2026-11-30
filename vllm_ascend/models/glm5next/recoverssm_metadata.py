@@ -74,6 +74,14 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
 
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        whole_kda = getattr(metadata, "whole_kda", None)
+        if whole_kda is not None:
+            # Dummy requests share state page zero; keep their WholeKDA execution read-only.
+            whole_kda[2].zero_()
+        return metadata
+
     def _normalize_graph_padding(self, m, num_actual_reqs, num_decode_draft_tokens_cpu):
         # Exclude graph-padded requests from sampler rows and accepted-state commit metadata.
         if num_actual_reqs is not None and num_actual_reqs < m.num_reqs:
