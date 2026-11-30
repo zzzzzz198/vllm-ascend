@@ -709,6 +709,47 @@ def test_mqsmla_nope_metadata_and_indices(monkeypatch):
     torch.testing.assert_close(plans[0][:, 0], torch.tensor([2, 3, 0]))
 
 
+def test_mqsmla_plan_reuse_is_limited_to_one_step(monkeypatch):
+    metadata = SimpleNamespace(
+        block_size=128,
+        block_table=torch.zeros(1, 1, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([3], dtype=torch.int32),
+        max_query_len=3,
+        max_seq_len=3,
+        smla_metadata=torch.empty(sfa.MQSMLA_METADATA_SIZE, dtype=torch.int32),
+        smla_topk_length=torch.zeros(3, 1, dtype=torch.int32),
+        smla_valid_mask=torch.ones(3, 1, dtype=torch.bool),
+        mqsmla_plan_signature=None,
+    )
+    query = torch.ones(3, 2, 512, dtype=torch.bfloat16)
+    cache = torch.zeros(1, 128, 1, 544, dtype=torch.uint8)
+    calls = []
+
+    def metadata_op(**kwargs):
+        calls.append(kwargs["ori_topk_length"].clone())
+        return torch.zeros(sfa.MQSMLA_METADATA_SIZE, dtype=torch.int32)
+
+    monkeypatch.setattr(sfa, "mixed_quant_sparse_flash_mla_metadata_ori_fp8", metadata_op)
+    monkeypatch.setattr(sfa, "mixed_quant_sparse_flash_mla_ori_fp8", lambda q, **kwargs: (q,))
+    first_indices = torch.tensor([[[0, 1, -1]], [[1, 0, -1]], [[0, -1, -1]]], dtype=torch.int32)
+    second_indices = torch.tensor([[[1, 0, -1]], [[0, 1, -1]], [[0, -1, -1]]], dtype=torch.int32)
+    sfa.sparse_mqsmla(query, cache, first_indices, metadata, 0.5)
+    sfa.sparse_mqsmla(query, cache, second_indices, metadata, 0.5)
+    assert len(calls) == 1
+
+    next_step = SimpleNamespace(**vars(metadata))
+    next_step.mqsmla_plan_signature = None
+    shorter_indices = torch.tensor([[[0, -1, -1]], [[1, -1, -1]], [[0, -1, -1]]], dtype=torch.int32)
+    sfa.sparse_mqsmla(query, cache, shorter_indices, next_step, 0.5)
+    assert len(calls) == 2
+    torch.testing.assert_close(next_step.smla_topk_length, torch.ones(3, 1, dtype=torch.int32))
+
+    wider_query = torch.ones(3, 4, 512, dtype=torch.bfloat16)
+    sfa.sparse_mqsmla(wider_query, cache, second_indices, metadata, 0.5)
+    assert len(calls) == 3
+
+
 def test_mqsmla_dispatch_is_explicit():
     impl = object.__new__(sfa.AscendSFAImpl)
     impl.enable_sparse_sfa_turboquant = False
