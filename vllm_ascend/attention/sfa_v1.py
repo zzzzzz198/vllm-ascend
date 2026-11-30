@@ -321,20 +321,26 @@ def sparse_mqsmla(query, cache, indices, metadata, scale):
     if metadata.smla_metadata is None:
         raise RuntimeError("MQSMLA requires persistent metadata owned by SparseMLAMetadataState.")
     topk_length = metadata.smla_topk_length[: query.shape[0]]
-    metadata.smla_topk_length.zero_()
-    valid = metadata.smla_valid_mask[: query.shape[0]]
-    topk_length.copy_((indices >= 0).sum(dim=-1, dtype=torch.int32).masked_fill(~valid, 0))
-    cu_seqlens_q = metadata.query_start_loc
-    if query.shape[0] != metadata.smla_topk_length.shape[0]:
-        cu_seqlens_q = cu_seqlens_q.clamp(max=query.shape[0])
-    build_mqsmla_metadata(
-        metadata,
-        metadata.smla_metadata,
-        query.shape[1],
-        indices.shape[-1],
-        cu_seqlens_q,
-        topk_length,
-    )
+    plan_signature = (query.shape[0], query.shape[1], indices.shape[-1], metadata.block_size)
+    if getattr(metadata, "mqsmla_plan_signature", None) != plan_signature:
+        # GLM's model-defined lengths are shared by every layer in this step.
+        # Keep the cache on this per-step object so replay never reuses a plan
+        # from an earlier scheduling step.
+        metadata.smla_topk_length.zero_()
+        valid = metadata.smla_valid_mask[: query.shape[0]]
+        topk_length.copy_((indices >= 0).sum(dim=-1, dtype=torch.int32).masked_fill(~valid, 0))
+        cu_seqlens_q = metadata.query_start_loc
+        if query.shape[0] != metadata.smla_topk_length.shape[0]:
+            cu_seqlens_q = cu_seqlens_q.clamp(max=query.shape[0])
+        build_mqsmla_metadata(
+            metadata,
+            metadata.smla_metadata,
+            query.shape[1],
+            indices.shape[-1],
+            cu_seqlens_q,
+            topk_length,
+        )
+        metadata.mqsmla_plan_signature = plan_signature
     result = mixed_quant_sparse_flash_mla_ori_fp8(
         query.contiguous(),
         ori_kv=cache,
@@ -621,6 +627,7 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    mqsmla_plan_signature: tuple[int, int, int, int] | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
