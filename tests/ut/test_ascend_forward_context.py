@@ -20,7 +20,12 @@ def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0, megamoe_shared_expert_fusion=False),
+        lambda: SimpleNamespace(
+            enable_prefill_mc2=False,
+            enable_fused_mc2=0,
+            megamoe_shared_expert_fusion=False,
+            moe_comm_backend="default",
+        ),
     )
 
 
@@ -93,6 +98,7 @@ def _patch_select_moe_comm_method_deps(
     ep_world_size: int = 8,
     enable_fused_mc2: int = 0,
     is_moe: bool = True,
+    moe_comm_backend: str = "default",
 ):
     monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
     monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: capacity)
@@ -101,8 +107,108 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2, moe_comm_backend=moe_comm_backend),
     )
+
+
+def _make_deepep_model_config(is_draft: bool = False):
+    return SimpleNamespace(
+        architectures=["Glm5NextMTPModel" if is_draft else "Glm5NextForCausalLM"],
+        hf_text_config=SimpleNamespace(model_type="glm5_next_mtp" if is_draft else "glm5_next_text"),
+    )
+
+
+def _use_deepep_target_model(vllm_config):
+    model_config = _make_deepep_model_config()
+    vllm_config.model_config.architectures = model_config.architectures
+    vllm_config.model_config.hf_text_config = model_config.hf_text_config
+
+
+@pytest.mark.parametrize(
+    ("architectures", "model_type", "expected"),
+    [
+        (["Glm5NextForCausalLM"], "glm5_next", True),
+        (["Glm5NextForConditionalGeneration"], "glm5_next_text", True),
+        (["Glm5NextForCausalLM"], None, True),
+        ([], "glm5_next_text", True),
+        (["Glm5NextMTPModel"], "glm5_next_mtp", False),
+        (["Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"], "glm5_next", False),
+        (["DeepseekV3ForCausalLM"], "glm5_next_text", False),
+        (["Glm5NextForCausalLM"], "deepseek_v3", False),
+        ([], None, False),
+    ],
+)
+def test_is_deepep_model_supported_selects_exact_target_models(architectures, model_type, expected):
+    model_config = SimpleNamespace(
+        architectures=architectures,
+        hf_text_config=SimpleNamespace(model_type=model_type),
+    )
+
+    assert afc.is_deepep_model_supported(model_config) is expected
+
+
+@pytest.mark.parametrize(("is_draft", "expected"), [(False, False), (True, True)])
+def test_is_deepep_model_supported_gates_mtp_draft_model(is_draft, expected):
+    assert afc.is_deepep_model_supported(_make_deepep_model_config(is_draft=True), is_draft=is_draft) is expected
+
+
+def test_is_deepep_model_supported_rejects_missing_model_config():
+    assert afc.is_deepep_model_supported(None) is False
+
+
+def test_use_deepep_accepts_a5_glm_with_expert_parallel(monkeypatch):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        moe_comm_backend="deepep",
+    )
+    vllm_config = _make_vllm_config()
+    _use_deepep_target_model(vllm_config)
+    vllm_config.speculative_config = SimpleNamespace(draft_model_config=_make_deepep_model_config(is_draft=True))
+
+    assert afc.use_deepep(vllm_config) is True
+    assert afc.use_deepep(vllm_config, is_draft_model=True) is True
+
+
+@pytest.mark.parametrize(
+    "unsupported_condition",
+    [
+        "default_backend",
+        "a2",
+        "a3",
+        "other_model",
+        "expert_parallel_disabled",
+        "single_rank_ep",
+        "lora",
+    ],
+)
+def test_use_deepep_rejects_unsupported_conditions(monkeypatch, unsupported_condition):
+    device_type = AscendDeviceType.A5
+    ep_world_size = 8
+    moe_comm_backend = "deepep"
+    if unsupported_condition in ("a2", "a3"):
+        device_type = AscendDeviceType.A2 if unsupported_condition == "a2" else AscendDeviceType.A3
+    elif unsupported_condition == "default_backend":
+        moe_comm_backend = "default"
+    elif unsupported_condition == "single_rank_ep":
+        ep_world_size = 1
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=device_type,
+        ep_world_size=ep_world_size,
+        moe_comm_backend=moe_comm_backend,
+    )
+    vllm_config = _make_vllm_config()
+    _use_deepep_target_model(vllm_config)
+    if unsupported_condition == "other_model":
+        vllm_config.model_config.architectures = ["DeepseekV3ForCausalLM"]
+        vllm_config.model_config.hf_text_config.model_type = "deepseek_v3"
+    elif unsupported_condition == "expert_parallel_disabled":
+        vllm_config.parallel_config.enable_expert_parallel = False
+    elif unsupported_condition == "lora":
+        vllm_config.lora_config = SimpleNamespace()
+
+    assert afc.use_deepep(vllm_config) is False
 
 
 def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
@@ -170,6 +276,7 @@ def test_set_mc2_tokens_capacity_with_cudagraph_uses_capture_size_and_aligns(mon
         lambda: SimpleNamespace(
             enable_prefill_mc2=False,
             enable_fused_mc2=0,
+            moe_comm_backend="default",
             scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
         ),
     )
@@ -189,13 +296,29 @@ def test_set_mc2_tokens_capacity_prefill_mc2_uses_max_num_batched_tokens(monkeyp
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=0),
+        lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=0, moe_comm_backend="default"),
     )
     vllm_config = _make_vllm_config(tensor_parallel_size=8, max_num_batched_tokens=513)
 
     afc.set_mc2_tokens_capacity(vllm_config, max_num_reqs=16, uniform_decode_query_len=1)
 
     assert afc.get_mc2_tokens_capacity() == 520
+
+
+def test_set_mc2_tokens_capacity_deepep_covers_prefill(monkeypatch):
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_prefill_mc2=False, enable_fused_mc2=0, moe_comm_backend="deepep"),
+    )
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
+    vllm_config = _make_vllm_config(tensor_parallel_size=8, max_num_batched_tokens=8192)
+    _use_deepep_target_model(vllm_config)
+
+    afc.set_mc2_tokens_capacity(vllm_config, max_num_reqs=16, uniform_decode_query_len=1)
+
+    assert afc.get_mc2_tokens_capacity() == 8192
 
 
 @pytest.mark.parametrize(
@@ -248,6 +371,7 @@ def test_is_decode_only_node_true_for_decode_bench_connector(monkeypatch):
         "get_ascend_config",
         lambda: SimpleNamespace(
             enable_fused_mc2=0,
+            moe_comm_backend="default",
             scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
         ),
     )
@@ -262,6 +386,7 @@ def test_is_decode_only_node_true_for_kv_consumer(monkeypatch):
         "get_ascend_config",
         lambda: SimpleNamespace(
             enable_fused_mc2=0,
+            moe_comm_backend="default",
             scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
         ),
     )
@@ -320,6 +445,79 @@ def test_select_moe_comm_method_uses_allgather_without_effective_expert_parallel
     vllm_config = _make_vllm_config(enable_expert_parallel=enable_expert_parallel)
 
     assert afc.select_moe_comm_method(16, vllm_config) == MoECommType.ALLGATHER
+
+
+@pytest.mark.parametrize("num_tokens", [128, 4097])
+@pytest.mark.parametrize("is_draft_model", [False, True])
+def test_select_moe_comm_method_prioritizes_deepep(monkeypatch, num_tokens, is_draft_model):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=128,
+        moe_comm_backend="deepep",
+    )
+    vllm_config = _make_vllm_config(top_k_experts=4)
+    _use_deepep_target_model(vllm_config)
+    if is_draft_model:
+        vllm_config.speculative_config = SimpleNamespace(draft_model_config=_make_deepep_model_config(is_draft=True))
+
+    assert (
+        afc.select_moe_comm_method(
+            num_tokens,
+            vllm_config,
+            is_draft_model=is_draft_model,
+            draft_moe_quant_type=QuantType.W8A8MXFP,
+        )
+        == MoECommType.DEEPEP
+    )
+
+
+def test_select_moe_comm_method_rejects_non_mxfp8_deepep_draft(monkeypatch):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=128,
+        moe_comm_backend="deepep",
+    )
+    vllm_config = _make_vllm_config()
+    _use_deepep_target_model(vllm_config)
+    vllm_config.speculative_config = SimpleNamespace(draft_model_config=_make_deepep_model_config(is_draft=True))
+
+    with pytest.raises(ValueError, match="GLM MTP draft model"):
+        afc.select_moe_comm_method(
+            128,
+            vllm_config,
+            is_draft_model=True,
+            draft_moe_quant_type=QuantType.NONE,
+        )
+
+
+@pytest.mark.parametrize(
+    ("device_type", "num_tokens", "world_size", "top_k_experts", "expected"),
+    [
+        (AscendDeviceType.A2, 128, 16, 1, MoECommType.MC2),
+        (AscendDeviceType.A2, 129, 16, 1, MoECommType.ALLGATHER),
+        (AscendDeviceType.A3, 129, 8, 1, MoECommType.ALLTOALL),
+        (AscendDeviceType.A5, 129, 2, 4, MoECommType.ALLGATHER),
+    ],
+)
+def test_select_moe_comm_method_default_backend_preserves_existing_paths(
+    monkeypatch,
+    device_type,
+    num_tokens,
+    world_size,
+    top_k_experts,
+    expected,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=device_type,
+        capacity=128,
+        ep_world_size=world_size,
+    )
+    vllm_config = _make_vllm_config(world_size=world_size, top_k_experts=top_k_experts)
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
 @pytest.mark.parametrize(
@@ -747,6 +945,7 @@ def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, dev
             enable_prefill_mc2=False,
             enable_fused_mc2=1,
             megamoe_shared_expert_fusion=shared_fusion,
+            moe_comm_backend="default",
             scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
         ),
     )

@@ -1,3 +1,5 @@
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -14,10 +16,11 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoEAllGatherCom
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
     AlltoAllCommImpl,
+    DeepEPCommImpl,
     FusedMC2CommImpl,
     MC2CommImpl,
 )
-from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
+from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithDeepEP, TokenDispatcherWithMC2
 from vllm_ascend.quantization.methods.base import QuantType
 
 
@@ -266,6 +269,219 @@ class TestMoECommMethod(TestBase):
             self.assertNotIn("activation_clamp", kwargs)
             self.assertIsNone(kwargs["x_active_mask"])
             self.assertEqual(kwargs["weight1_type"], 296)
+
+    def _make_deepep_dispatcher(self, world_size=2, rank=1, max_num_tokens=8):
+        ep_group = MagicMock()
+        ep_group.device_group = "ep_device_group"
+        ep_group.world_size = world_size
+        ep_group.rank_in_group = rank
+        patch_get_ep_group = patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group",
+            return_value=ep_group,
+        )
+        patch_get_ep_group.start()
+        self.addCleanup(patch_get_ep_group.stop)
+        dispatcher = TokenDispatcherWithDeepEP(
+            top_k=2,
+            num_experts=world_size * 2,
+            num_local_experts=2,
+            hidden_dim=16,
+            max_num_tokens_per_rank=max_num_tokens,
+        )
+        return dispatcher, ep_group
+
+    def test_deepep_dispatch_combine_and_close(self):
+        dispatcher, _ = self._make_deepep_dispatcher()
+        handle = SimpleNamespace(num_recv_tokens_per_expert_list=[1, 2])
+        recv_x = torch.ones(3, 16)
+        recv_weights = torch.tensor([0.5, 0.25, 1.0])
+        event = MagicMock()
+        buffer = MagicMock()
+        buffer.dispatch.return_value = (recv_x, None, recv_weights, handle, event)
+        combined = torch.ones(1, 16)
+        combine_event = MagicMock()
+        buffer.combine.return_value = (combined, None, combine_event)
+        dispatcher.buffer = buffer
+        token_input = MagicMock()
+        token_input.hidden_states = torch.ones(1, 16, dtype=torch.bfloat16)
+        token_input.topk_ids = torch.tensor([[0, 1]], dtype=torch.int32)
+        token_input.topk_weights = torch.tensor([[0.5, 0.25]])
+        token_input.quant.quant_type = QuantType.W8A8MXFP
+        token_input.routing.mc2_mask = torch.tensor([True])
+
+        output = dispatcher.token_dispatch(token_input)
+
+        dispatch_kwargs = buffer.dispatch.call_args.kwargs
+        self.assertEqual(dispatch_kwargs["topk_idx"].dtype, torch.int64)
+        self.assertEqual(dispatch_kwargs["topk_weights"].dtype, torch.float32)
+        self.assertEqual(dispatch_kwargs["num_experts"], 4)
+        self.assertTrue(dispatch_kwargs["do_expand"])
+        torch.testing.assert_close(output.hidden_states, recv_x)
+        torch.testing.assert_close(output.group_list, torch.tensor([1, 2]))
+        self.assertIs(output.topk_scales, recv_weights)
+        event.current_stream_wait.assert_called_once_with()
+
+        result = dispatcher.token_combine(recv_x, output.combine_metadata)
+        self.assertIs(result, combined)
+        buffer.combine.assert_called_once_with(recv_x, handle)
+        combine_event.current_stream_wait.assert_called_once_with()
+        dispatcher.close()
+        dispatcher.close()
+        buffer.destroy.assert_called_once_with()
+
+    def test_deepep_masks_padding_and_recovers_low_latency_counts(self):
+        dispatcher, ep_group = self._make_deepep_dispatcher()
+        handle = SimpleNamespace(num_recv_tokens_per_expert_list=[1, 0])
+        buffer = MagicMock()
+        buffer.dispatch.return_value = (torch.ones(1, 16), None, None, handle, None)
+        dispatcher.buffer = buffer
+        token_input = MagicMock()
+        token_input.hidden_states = torch.ones(2, 16, dtype=torch.bfloat16)
+        token_input.topk_ids = torch.tensor([[0, 1], [2, 3]])
+        token_input.topk_weights = torch.ones(2, 2)
+        token_input.quant.quant_type = QuantType.W8A8MXFP
+        token_input.routing.mc2_mask = torch.tensor([True, False])
+
+        output = dispatcher.token_dispatch(token_input)
+
+        dispatch_kwargs = buffer.dispatch.call_args.kwargs
+        torch.testing.assert_close(dispatch_kwargs["topk_idx"], torch.tensor([[0, 1], [-1, -1]]))
+        torch.testing.assert_close(dispatch_kwargs["topk_weights"], torch.tensor([[1.0, 1.0], [0.0, 0.0]]))
+        self.assertIsNone(output.topk_scales)
+        handle.num_recv_tokens_per_expert_list = None
+        with patch("vllm_ascend.ops.fused_moe.token_dispatcher.torch.distributed.all_reduce") as all_reduce:
+            group_list = dispatcher._get_group_list(handle, dispatch_kwargs["topk_idx"])
+        torch.testing.assert_close(group_list, torch.tensor([0, 0]))
+        all_reduce.assert_called_once()
+        self.assertIs(all_reduce.call_args.kwargs["group"], ep_group.device_group)
+
+    def test_deepep_buffer_capacity_selection(self):
+        ht_workspace_bytes = 2 << 20
+        for world_size, max_num_tokens, expected_bytes in (
+            (16, 256, 8 << 30),
+            (2, 256, ht_workspace_bytes),
+            (16, 512, ht_workspace_bytes),
+            (256, 256, ht_workspace_bytes),
+        ):
+            with self.subTest(world_size=world_size, max_num_tokens=max_num_tokens):
+                dispatcher, ep_group = self._make_deepep_dispatcher(world_size, 1, max_num_tokens)
+                with (
+                    patch(
+                        "vllm_ascend.ops.fused_moe.token_dispatcher._create_deepep_buffer",
+                        return_value=MagicMock(),
+                    ) as create_buffer,
+                    patch(
+                        "vllm_ascend.ops.fused_moe.token_dispatcher._get_deepep_high_throughput_workspace_bytes",
+                        return_value=ht_workspace_bytes,
+                    ) as size_workspace,
+                ):
+                    buffer = dispatcher._get_buffer()
+                self.assertIs(dispatcher._get_buffer(), buffer)
+                create_buffer.assert_called_once_with(
+                    ep_group.device_group,
+                    expected_bytes,
+                    max_num_tokens,
+                    16,
+                    2,
+                )
+                if expected_bytes == ht_workspace_bytes:
+                    size_workspace.assert_called_once_with(
+                        ep_group.device_group,
+                        max_num_tokens,
+                        16,
+                        2,
+                        world_size,
+                        world_size * 2,
+                    )
+                else:
+                    size_workspace.assert_not_called()
+
+    def test_deepep_ht_workspace_uses_worst_case_receive_rows(self):
+        size_hint = MagicMock(return_value=2 << 20)
+        deep_ep = ModuleType("deep_ep")
+        buffers = ModuleType("deep_ep.buffers")
+        layout = ModuleType("deep_ep.buffers._elastic_layout")
+        layout.elastic_size_hint = size_hint
+        deep_ep.buffers = buffers
+        buffers._elastic_layout = layout
+        modules = {
+            "deep_ep": deep_ep,
+            "deep_ep.buffers": buffers,
+            "deep_ep.buffers._elastic_layout": layout,
+        }
+        workspace_helper = sys.modules[
+            "vllm_ascend.ops.fused_moe.token_dispatcher"
+        ]._get_deepep_high_throughput_workspace_bytes
+
+        with patch.dict(sys.modules, modules):
+            result = workspace_helper("ep_group", 32, 64, 2, 8, 16)
+
+        self.assertEqual(result, 2 << 20)
+        size_hint.assert_called_once_with(8, 32, 2, 16, 512, 512, False, 64)
+
+    def test_deepep_applies_only_high_throughput_router_weights(self):
+        comm = object.__new__(DeepEPCommImpl)
+        hidden_states = torch.ones(2, 16, dtype=torch.bfloat16)
+        token_output = SimpleNamespace(topk_scales=torch.tensor([0.5, 0.25]))
+        weighted = comm._apply_topk_scales(hidden_states, token_output)
+        torch.testing.assert_close(weighted[0], torch.full((16,), 0.5, dtype=torch.bfloat16))
+        torch.testing.assert_close(weighted[1], torch.full((16,), 0.25, dtype=torch.bfloat16))
+        token_output.topk_scales = None
+        self.assertIs(comm._apply_topk_scales(hidden_states, token_output), hidden_states)
+
+    def test_deepep_rejects_invalid_dispatcher_configuration(self):
+        self._make_deepep_dispatcher()
+        for overrides, message in (
+            ({"num_experts": 6}, "evenly distributed"),
+            ({"hidden_dim": 15}, "hidden size"),
+            ({"top_k": 17}, "top-k"),
+        ):
+            kwargs = {
+                "top_k": 2,
+                "num_experts": 4,
+                "num_local_experts": 2,
+                "hidden_dim": 16,
+                "max_num_tokens_per_rank": 8,
+            }
+            kwargs.update(overrides)
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, message):
+                TokenDispatcherWithDeepEP(**kwargs)
+
+    def test_deepep_rejects_invalid_router_shape_before_dispatch(self):
+        dispatcher, _ = self._make_deepep_dispatcher()
+        dispatcher.buffer = MagicMock()
+        token_input = MagicMock()
+        token_input.hidden_states = torch.ones(2, 16, dtype=torch.bfloat16)
+        token_input.topk_ids = torch.ones(2, 1, dtype=torch.int32)
+        token_input.topk_weights = torch.ones(2, 1)
+        token_input.quant.quant_type = QuantType.W8A8MXFP
+        token_input.routing.mc2_mask = None
+
+        with self.assertRaisesRegex(ValueError, r"shape \(2, 2\)"):
+            dispatcher.token_dispatch(token_input)
+        dispatcher.buffer.dispatch.assert_not_called()
+
+    def test_deepep_allows_empty_receive_rank(self):
+        dispatcher, _ = self._make_deepep_dispatcher()
+        handle = SimpleNamespace(num_recv_tokens_per_expert_list=[0, 0])
+        buffer = MagicMock()
+        buffer.dispatch.return_value = (torch.empty(0, 16), None, torch.empty(0), handle, None)
+        combined = torch.ones(1, 16)
+        buffer.combine.return_value = (combined, None, None)
+        dispatcher.buffer = buffer
+        token_input = MagicMock()
+        token_input.hidden_states = torch.ones(1, 16, dtype=torch.bfloat16)
+        token_input.topk_ids = torch.tensor([[0, 1]])
+        token_input.topk_weights = torch.ones(1, 2)
+        token_input.quant.quant_type = QuantType.W8A8MXFP
+        token_input.routing.mc2_mask = None
+
+        output = dispatcher.token_dispatch(token_input)
+
+        self.assertEqual(output.hidden_states.shape[0], 0)
+        torch.testing.assert_close(output.group_list, torch.tensor([0, 0]))
+        self.assertIs(dispatcher.token_combine(output.hidden_states, output.combine_metadata), combined)
+        buffer.combine.assert_called_once()
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.PrepareAndFinalizeWithAllGather")

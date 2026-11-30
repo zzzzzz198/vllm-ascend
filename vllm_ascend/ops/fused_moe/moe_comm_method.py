@@ -20,11 +20,12 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_mc2_tokens_capacity, use_deepep
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -43,11 +44,13 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     MoETokenDispatcher,
     TokenDispatcherWithAll2AllV,
     TokenDispatcherWithAllGather,
+    TokenDispatcherWithDeepEP,
     TokenDispatcherWithMC2,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
+_DEEP_EP_MAX_TOKENS_PER_RANK = 16384
 
 
 def _moe_config_key(
@@ -71,8 +74,17 @@ def setup_moe_comm_method(moe_config):
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
+        if use_deepep(get_current_vllm_config()):
+            _MoECommMethods[_moe_config_key(MoECommType.DEEPEP, moe_config)] = DeepEPCommImpl(moe_config)
     else:
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
+
+
+def shutdown_moe_comm_methods() -> None:
+    for comm_method in list(_MoECommMethods.values()):
+        close = getattr(comm_method, "close", None)
+        if callable(close):
+            close()
 
 
 @dataclass
@@ -164,6 +176,7 @@ class MoECommMethod(ABC):
             mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
         else:
             mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
+        mlp_output = self._apply_topk_scales(mlp_output, token_dispatch_output)
 
         before_combine_evt = maybe_record_event()
         routed_out = self.token_dispatcher.token_combine(
@@ -182,6 +195,9 @@ class MoECommMethod(ABC):
             group_list_type=token_dispatch_output.group_list_type,
             expert_tokens=token_dispatch_output.group_list,
         )
+
+    def _apply_topk_scales(self, hidden_states, token_dispatch_output):
+        return hidden_states
 
     def _apply_mlp(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         raise NotImplementedError(
@@ -270,6 +286,37 @@ class AlltoAllCommImpl(MoECommMethod):
 
     def _get_prepare_finalize(self):
         return PrepareAndFinalizeWithAll2All(self.moe_config)
+
+
+class DeepEPCommImpl(MoECommMethod):
+    def _get_token_dispatcher(self):
+        vllm_config = get_current_vllm_config()
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        max_num_tokens = get_mc2_tokens_capacity() // tp_size
+        if not 0 < max_num_tokens <= _DEEP_EP_MAX_TOKENS_PER_RANK:
+            raise ValueError(
+                f"DeepEP requires a per-rank token capacity in [1, {_DEEP_EP_MAX_TOKENS_PER_RANK}], "
+                f"got {max_num_tokens}."
+            )
+        return TokenDispatcherWithDeepEP(
+            top_k=self.moe_config.experts_per_token,
+            num_experts=self.moe_config.num_experts,
+            num_local_experts=self.moe_config.num_local_experts,
+            hidden_dim=self.moe_config.hidden_dim,
+            max_num_tokens_per_rank=max_num_tokens,
+        )
+
+    def _get_prepare_finalize(self):
+        return PrepareAndFinalizeWithMC2(self.moe_config)
+
+    def _apply_topk_scales(self, hidden_states, token_dispatch_output):
+        topk_scales = token_dispatch_output.topk_scales
+        if topk_scales is None:
+            return hidden_states
+        return hidden_states * topk_scales.unsqueeze(-1).to(hidden_states.dtype)
+
+    def close(self) -> None:
+        self.token_dispatcher.close()
 
 
 class FusedMC2CommImpl(MoECommMethod):

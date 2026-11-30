@@ -29,12 +29,52 @@ class MoECommType(Enum):
     MC2 = 1
     ALLTOALL = 2
     FUSED_MC2 = 3
+    DEEPEP = 4
+
+
+_DEEPEP_MODEL_ARCHITECTURES = frozenset(
+    {
+        "Glm5NextForCausalLM",
+        "Glm5NextForConditionalGeneration",
+    }
+)
+_DEEPEP_MODEL_TYPES = frozenset({"glm5_next", "glm5_next_text"})
+
+
+def is_deepep_model_supported(model_config, is_draft: bool = False) -> bool:
+    if model_config is None:
+        return False
+    architectures = getattr(model_config, "architectures", None) or []
+    allowed_architectures = _DEEPEP_MODEL_ARCHITECTURES | ({"Glm5NextMTPModel"} if is_draft else set())
+    if architectures and (len(architectures) != 1 or architectures[0] not in allowed_architectures):
+        return False
+    text_config = getattr(model_config, "hf_text_config", None)
+    model_type = getattr(text_config, "model_type", None)
+    allowed_model_types = _DEEPEP_MODEL_TYPES | ({"glm5_next_mtp"} if is_draft else set())
+    return model_type in allowed_model_types if model_type is not None else bool(architectures)
+
+
+def use_deepep(vllm_config: VllmConfig, is_draft_model: bool = False) -> bool:
+    if getattr(get_ascend_config(), "moe_comm_backend", "default") != "deepep":
+        return False
+    model_config = vllm_config.model_config
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        model_config = getattr(speculative_config, "draft_model_config", None) or model_config
+    return (
+        get_current_hardware_profile().supports(HardwareCapability.DEEPEP_MOE_COMM)
+        and is_deepep_model_supported(model_config, is_draft=is_draft_model)
+        and vllm_config.parallel_config.enable_expert_parallel
+        and get_ep_group().world_size > 1
+        and getattr(vllm_config, "lora_config", None) is None
+    )
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
+_DEEP_EP_MAX_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
 
@@ -87,7 +127,8 @@ def get_mrv2_in_profile_run() -> bool:
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
-        is_mega_moe_supported()
+        getattr(get_ascend_config(), "moe_comm_backend", "default") != "deepep"
+        and is_mega_moe_supported()
         and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
         and get_ascend_config().enable_fused_mc2 == 1
         and is_moe_model(vllm_config)
@@ -244,11 +285,15 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
 
     ascend_config = get_ascend_config()
     use_mega_moe = use_cann_megamoe(vllm_config)
+    use_deep_ep = use_deepep(vllm_config)
 
     # Shared-expert MegaMoe also handles scheduler-sized profile runs on
     # decode-only nodes, so its symmetric buffer must cover the profile batch.
-    use_scheduler_capacity = ascend_config.enable_prefill_mc2 or (
-        use_mega_moe and (not _is_decode_only_node(vllm_config) or ascend_config.megamoe_shared_expert_fusion)
+    # DeepEP serves both prefill and decode and needs the same scheduler bound.
+    use_scheduler_capacity = (
+        ascend_config.enable_prefill_mc2
+        or use_deep_ep
+        or (use_mega_moe and (not _is_decode_only_node(vllm_config) or ascend_config.megamoe_shared_expert_fusion))
     )
     if use_scheduler_capacity:
         max_num_tokens = get_pcp_profile_num_tokens(
@@ -286,14 +331,14 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
 
     # Use integer arithmetic for ceiling division.
     num_tokens_per_tp_rank = (max_num_tokens + tp_size - 1) // tp_size
-    # keep the num_tokens_per_tp_rank less than fused_mc2 (mega_moe) tokens per rank limit
-    if ascend_config.enable_fused_mc2:
+    # keep the num_tokens_per_tp_rank within the selected operator's limit
+    if use_deep_ep:
+        num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _DEEP_EP_MAX_TOKENS_PER_RANK_LIMIT)
+    elif ascend_config.enable_fused_mc2:
         if use_mega_moe:
             num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MEGA_MOE_TOKENS_PER_RANK_LIMIT)
         else:
             num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT)
-
-    # keep the num_tokens_per_tp_rank less than mc2 tokens per rank limit
     else:
         num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MC2_TOKENS_PER_RANK_LIMIT)
     _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
@@ -433,6 +478,10 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
+    elif use_deepep(vllm_config, is_draft_model=is_draft_model):
+        if is_draft_model and draft_moe_quant_type is not QuantType.W8A8MXFP:
+            raise ValueError("DeepEP requires W8A8 MXFP8 routed experts in the GLM MTP draft model.")
+        moe_comm_type = MoECommType.DEEPEP
     elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
         # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
         # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
