@@ -34,6 +34,7 @@ def tilelang_kda(monkeypatch):
     torch_npu = ModuleType("torch_npu")
     torch_npu.npu_format_cast = lambda tensor, fmt: tensor
     monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+    monkeypatch.setattr(torch.version, "cann", None)
     monkeypatch.setattr(
         torch,
         "npu",
@@ -106,6 +107,32 @@ def test_full_mode_keeps_original_output_projection_abi(tilelang_kda, monkeypatc
     assert compile_hybrid.call_args.kwargs["fuse_output"] is True
     assert len(kernel.call_args.args) == 19
     assert output.data_ptr() == kernel.call_args.args[3].data_ptr()
+
+
+def test_static_allocate_preserves_benchmark_api(tilelang_kda):
+    hidden = torch.empty(6, 4096, dtype=torch.bfloat16)
+
+    assert len(tilelang_kda.WholeKDA.allocate(hidden)) == 5
+    assert len(tilelang_kda.WholeKDA.allocate(hidden, fuse_output=False)) == 4
+
+
+@pytest.mark.parametrize(
+    "version,expected",
+    [(None, False), ("9.2.1", False), ("9.3.0", True), ("10.0.0", True), ("unknown", False)],
+)
+def test_cann_version_selects_multikernel_backend(tilelang_kda, version, expected):
+    assert tilelang_kda._cann_needs_multikernel(version) is expected
+
+
+def test_cache_layout_selects_record_addressing(tilelang_kda):
+    current = tilelang_kda.WholeKDA(make_layer())
+    assert current.compact_records
+
+    layer = make_layer()
+    records = layer.recoverssm_records
+    layer.kv_cache = (*layer.kv_cache, records.correction, records.key_gate)
+    legacy = tilelang_kda.WholeKDA(layer)
+    assert not legacy.compact_records
 
 
 def test_projection_weights_must_be_bf16(tilelang_kda):

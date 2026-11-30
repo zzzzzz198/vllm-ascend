@@ -429,19 +429,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
-        whole_kda_device = (
-            hasattr(torch, "npu")
-            and torch.npu.is_available()
-            and torch.npu.get_device_name(torch.npu.current_device()) == "Ascend950DT_9581"
-        )
-        self._pad_verify_projection = (
+        whole_kda_device = ""
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            whole_kda_device = torch.npu.get_device_name(torch.npu.current_device())
+        whole_kda_shape = (
             self.use_recoverssm
             and num_spec == 5
             and self.tp_size == 1
             and self.hidden_size == 4096
             and self.num_heads == 64
-            and whole_kda_device
         )
+        self._pad_verify_projection = whole_kda_shape and whole_kda_device == "Ascend950DT_9581"
+        self._whole_kda_supported = whole_kda_shape and whole_kda_device.startswith("Ascend950DT")
         projection_tp_size = self.tp_size
         merged_linear_kwargs = {}
         self.projection_tp: KDAInputProjectionTP | None = None
@@ -556,8 +555,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
         tilelang_available = find_spec("tilelang") is not None
-        self._whole_kda_eligible = self._pad_verify_projection and self.projection_tp is None and tilelang_available
-        if self._pad_verify_projection and self.projection_tp is None and not tilelang_available:
+        whole_kda_requested = self._whole_kda_supported and self.projection_tp is None
+        self._whole_kda_eligible = whole_kda_requested and tilelang_available
+        if whole_kda_requested and not tilelang_available:
             logger.warning_once(
                 "WholeKDA fallback: TileLang is unavailable; GLM KDA verification uses the native path."
             )
@@ -656,7 +656,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         rows = hidden_states.size(0)
         workspace = self._whole_kda_workspaces.get(rows)
         if workspace is None:
-            workspace = self._whole_kda.allocate(hidden_states)
+            workspace = self._whole_kda.allocate(hidden_states, fuse_output=False)
             self._whole_kda_workspaces[rows] = workspace
         wait_for_kv_layer_from_connector(self.prefix)
         record_attention_compute_start()

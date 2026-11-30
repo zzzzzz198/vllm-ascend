@@ -177,7 +177,7 @@ def test_whole_kda_reuses_workspace_and_preserves_output_projection(monkeypatch,
 
     results = [layer._forward_whole_kda(hidden, metadata, output_buffer) for _ in range(2)]
 
-    layer._whole_kda.allocate.assert_called_once_with(hidden)
+    layer._whole_kda.allocate.assert_called_once_with(hidden, fuse_output=False)
     assert layer._whole_kda.call_count == 2
     assert all(call.args == (hidden, metadata, workspace) for call in layer._whole_kda.call_args_list)
     assert layer.o_proj.call_count == 2

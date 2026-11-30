@@ -473,8 +473,9 @@ def small_batch_program(
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
                     if Accepted[2, b] > 0:
-                        cr = Accepted[1, b] * corr_stride + h * L
-                        kr = Accepted[1, b] * kg_stride + h * L
+                        record = b if getattr(c, "compact_records", False) else Accepted[1, b]
+                        cr = record * corr_stride + h * L
+                        kr = record * kg_stride + h * L
                         T.copy(corr, Correction[cr : cr + L, :])
                         T.copy(kg, KG[kr : kr + L, :])
                 else:

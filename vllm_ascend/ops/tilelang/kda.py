@@ -247,7 +247,9 @@ def compose(c, layout, lower):
 
 
 @lru_cache(maxsize=128)
-def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=False, fuse_output=True):
+def compile_hybrid(
+    eps, lower_bound, layout, m, single, simd, paired_batch10=False, fuse_output=True, compact_records=False
+):
     import regex as re
     from tilelang.jit.kernel import JITKernel
 
@@ -262,6 +264,7 @@ def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=Fal
         hidden=4096,
         dim=128,
         fuse_output=fuse_output,
+        compact_records=compact_records,
     )
 
     class ComposedKernel(JITKernel):
@@ -291,6 +294,37 @@ def compile_hybrid(eps, lower_bound, layout, m, single, simd, paired_batch10=Fal
     return ComposedKernel(abi(cfg, layout), target="ascend", execution_backend="cython")
 
 
+@lru_cache(maxsize=128)
+def compile_middle(eps, lower_bound, layout, m, single, simd, compact_records):
+    from tilelang.jit.kernel import JITKernel
+
+    cfg = SimpleNamespace(
+        eps=eps,
+        lower_bound=lower_bound,
+        batch=1 if single else 2,
+        tile_rows=m,
+        simd=simd,
+        tokens=6,
+        heads=64,
+        hidden=4096,
+        dim=128,
+        compact_records=compact_records,
+    )
+    middle = simd_middle_program if simd else small_batch_program
+    program = middle(cfg, page_layout=layout, batch_gates=False, fast_math=True)
+    return JITKernel(program, target="ascend", execution_backend="cython")
+
+
+def _cann_needs_multikernel(version):
+    if not version:
+        return False
+    try:
+        release = tuple(int(part) for part in version.split("-")[0].split(".")[:2])
+    except ValueError:
+        return False
+    return release >= (9, 3)
+
+
 class WholeKDA:
     """Bind BF16 verify weights and paged ReplaySSM storage for a single layer.
 
@@ -302,7 +336,9 @@ class WholeKDA:
         import torch
 
         self.fuse_output = fuse_output
+        self.multikernel = _cann_needs_multikernel(torch.version.cann)
         cache = layer.kv_cache
+        self.compact_records = len(cache) == 2
         if len(cache) == 2:
             conv, state = cache
             records = layer.recoverssm_records
@@ -351,6 +387,10 @@ class WholeKDA:
         }
         if self.fuse_output:
             values["wo"] = pack_weight(weight(layer.o_proj), 0, 0)
+        if self.multikernel:
+            values["input_weight"] = weight(layer.in_proj_qkvbfg_a)
+            if self.fuse_output:
+                values["output_weight"] = weight(layer.o_proj)
         if getattr(layer, "_merged_conv_weight", None) is not None:
             values["cw"] = layer._merged_conv_weight.reshape(4, 3, 64, 128).permute(2, 1, 0, 3).contiguous()
         else:
@@ -368,14 +408,43 @@ class WholeKDA:
             else:
                 setattr(self, name, value)
 
-    def allocate(self, x):
+    @staticmethod
+    def allocate(x, fuse_output=True):
         rows = x.shape[0]
         padded = (rows + 63) // 64 * 64
         gates = (((rows + 31) // 32) * 32, 64, 128)
         buffers = (x.new_empty((padded, 24896)), x.new_empty((rows, 8192)))
-        if self.fuse_output:
+        if fuse_output:
             buffers += (x.new_empty((padded, 4096)),)
         return (*buffers, x.new_empty(gates), x.new_empty(gates))
+
+    def _call_multikernel(self, x, metadata, buffers, batch, m):
+        import torch
+
+        rows = x.shape[0]
+        p, y = buffers[:2]
+        p[:rows].copy_(torch.nn.functional.linear(x, self.input_weight))
+        kernel = compile_middle(*self.config, m, batch == 1, batch >= 10, self.compact_records)
+        kernel(
+            p,
+            self.wf,
+            self.wg,
+            self.cw,
+            self.conv,
+            self.state,
+            metadata,
+            self.a,
+            self.dt,
+            self.nw,
+            y,
+            self.corr,
+            self.kg,
+        )
+        if not self.fuse_output:
+            return y[:rows]
+        out = buffers[2]
+        out[:rows].copy_(torch.nn.functional.linear(y, self.output_weight))
+        return out[:rows]
 
     def __call__(self, x, metadata, workspace=None):
         import torch
@@ -387,12 +456,22 @@ class WholeKDA:
             raise ValueError("Expected six tokens per request and three metadata fields")
         if metadata.dtype != torch.int32 or not metadata.is_contiguous():
             raise ValueError("Expected contiguous int32 metadata")
-        buffers = self.allocate(x) if workspace is None else workspace
+        buffers = self.allocate(x, self.fuse_output) if workspace is None else workspace
         gate_shape = ((rows + 31) // 32 * 32, 64, 128)
         batch = rows // 6
         m = (rows + 15) // 16 * 16 if batch <= 50 else 64
+        if self.multikernel:
+            return self._call_multikernel(x, metadata, buffers, batch, m)
         paired_batch10 = batch == 10 and self.paired_batch10 and self.fuse_output
-        kernel = compile_hybrid(*self.config, m, batch == 1, batch >= 10, paired_batch10, fuse_output=self.fuse_output)
+        kernel = compile_hybrid(
+            *self.config,
+            m,
+            batch == 1,
+            batch >= 10,
+            paired_batch10,
+            fuse_output=self.fuse_output,
+            compact_records=self.compact_records,
+        )
         if self.fuse_output:
             if len(buffers) == 3:
                 buffers = (*buffers, x.new_empty(gate_shape), x.new_empty(gate_shape))
