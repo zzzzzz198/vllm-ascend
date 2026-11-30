@@ -164,26 +164,30 @@ def test_multikernel_uses_packed_gates_for_multiple_requests(tilelang_kda, monke
     assert gate_f.data_ptr() == workspace[-2].data_ptr()
     assert gate_g.data_ptr() == workspace[-1].data_ptr()
 
-    large_hidden = torch.zeros(42, 4096, dtype=torch.bfloat16)
-    large_workspace = fused.allocate(large_hidden, fuse_output=False)
-    fused(hidden, metadata, large_workspace)
-    args = kernel.call_args.args
-    assert args[0].shape == (64, 24896)
-    assert args[10].shape == (12, 64 * 128)
-    assert args[0].data_ptr() == large_workspace[0].data_ptr()
-    assert args[10].data_ptr() == large_workspace[1].data_ptr()
+    large_hidden = torch.zeros(96, 4096, dtype=torch.bfloat16)
+    large_metadata = torch.ones(3, 16, dtype=torch.int32)
+    fused(large_hidden, large_metadata)
+    assert compile_middle.call_args.args[5] is False
 
 
 def test_middle_uses_inline_gates_only_for_one_request(tilelang_kda, monkeypatch):
+    class JITKernel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def _compile_artifact(self, *args, **kwargs):
+            return SimpleNamespace(kernel_source="void main_kernel() {}\n")
+
     jit = ModuleType("tilelang.jit")
     kernel_module = ModuleType("tilelang.jit.kernel")
-    kernel_module.JITKernel = Mock()
+    kernel_module.JITKernel = JITKernel
     monkeypatch.setitem(sys.modules, "tilelang.jit", jit)
     monkeypatch.setitem(sys.modules, "tilelang.jit.kernel", kernel_module)
     tilelang_kda.compile_middle.cache_clear()
     layout = (8, 8, 8192, 768, 1536)
 
     tilelang_kda.compile_middle(1e-5, -5.0, layout, 96, False, False, True)
-    tilelang_kda.compile_middle(1e-5, -5.0, layout, 6, True, False, True)
+    kernel = tilelang_kda.compile_middle(1e-5, -5.0, layout, 6, True, False, True)
 
     assert [call.kwargs["batch_gates"] for call in tilelang_kda.small_batch_program.call_args_list] == [True, False]
+    assert kernel._compile_artifact().kernel_source.endswith("  asc_sync_pipe(PIPE_ALL);\n}\n")

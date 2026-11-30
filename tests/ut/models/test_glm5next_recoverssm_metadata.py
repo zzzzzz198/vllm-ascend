@@ -211,6 +211,15 @@ def test_whole_kda_metadata_reuses_graph_buffer_and_zeroes_padding():
     assert second.whole_kda[:, 0].tolist() == [2, 2, 4]
     assert second.whole_kda[:, 1:].count_nonzero().item() == 0
 
+    other_shape = metadata_for([2], [1])
+    builder._build_conv_metadata(SimpleNamespace(num_reqs=2), other_shape, None)
+    assert other_shape.whole_kda.shape == (3, 2)
+    assert other_shape.whole_kda.data_ptr() != address
+    reused = metadata_for([3], [2])
+    builder._build_conv_metadata(SimpleNamespace(num_reqs=4), reused, None)
+    assert reused.whole_kda.data_ptr() == address
+    assert len(builder._whole_kda_metadata_buffers) == 2
+
     eager = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
     eager.use_full_cuda_graph = False
     actual = metadata_for([5, 7], [1, 3])

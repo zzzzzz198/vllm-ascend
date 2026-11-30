@@ -598,6 +598,15 @@ class Glm5NextDecoderLayer(nn.Module):
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
 
+    @staticmethod
+    def _share_whole_kda_workspaces(layers):
+        workspaces = {}
+        for layer in layers:
+            attention = getattr(layer, "self_attn", None)
+            if hasattr(attention, "_whole_kda_workspaces"):
+                attention._whole_kda_workspaces = workspaces
+        return workspaces
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -657,6 +666,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        self._share_whole_kda_workspaces(self._active_layers)
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

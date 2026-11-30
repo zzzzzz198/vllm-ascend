@@ -310,9 +310,18 @@ def compile_middle(eps, lower_bound, layout, m, single, simd, compact_records):
         dim=128,
         compact_records=compact_records,
     )
+
+    class MiddleKernel(JITKernel):
+        def _compile_artifact(self, *args, **kwargs):
+            artifact = super()._compile_artifact(*args, **kwargs)
+            source = artifact.kernel_source.rstrip()
+            assert source.endswith("}")
+            artifact.kernel_source = source[:-1] + "  asc_sync_pipe(PIPE_ALL);\n}\n"
+            return artifact
+
     middle = simd_middle_program if simd else small_batch_program
     program = middle(cfg, page_layout=layout, batch_gates=not single, fast_math=True)
-    return JITKernel(program, target="ascend", execution_backend="cython")
+    return MiddleKernel(program, target="ascend", execution_backend="cython")
 
 
 def _cann_needs_multikernel(version):
@@ -435,7 +444,8 @@ class WholeKDA:
             wg.copy_(
                 torch.nn.functional.linear(p[:rows, gate_offset + 128 : gate_offset + 256], self.wg.view(64 * 128, 128))
             )
-        kernel = compile_middle(*self.config, m, batch == 1, batch >= 10, self.compact_records)
+        # The SIMD middle causes GM faults in high-concurrency CANN 9.3 graph replay.
+        kernel = compile_middle(*self.config, m, batch == 1, False, self.compact_records)
         kernel(
             p,
             wf,
@@ -469,12 +479,6 @@ class WholeKDA:
             raise ValueError("Expected contiguous int32 metadata")
         buffers = self.allocate(x, self.fuse_output) if workspace is None else workspace
         gate_shape = ((rows + 31) // 32 * 32, 64, 128)
-        if workspace is not None and len(buffers) == (5 if self.fuse_output else 4):
-            padded_rows = (rows + 63) // 64 * 64
-            p, y = buffers[:2]
-            out = (buffers[2][:padded_rows],) if self.fuse_output else ()
-            gf, gg = buffers[-2:]
-            buffers = (p[:padded_rows], y[:rows], *out, gf[: gate_shape[0]], gg[: gate_shape[0]])
         batch = rows // 6
         m = (rows + 15) // 16 * 16 if batch <= 50 else 64
         if self.multikernel:

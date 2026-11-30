@@ -160,10 +160,15 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         if not staged:
             metadata.whole_kda = torch.stack(rows).to(dtype=torch.int32).contiguous()
             return
-        buffer = getattr(self, "_whole_kda_metadata", None)
-        if buffer is None or buffer.shape != (3, batch_size) or buffer.device != rows[0].device:
+        buffers = getattr(self, "_whole_kda_metadata_buffers", None)
+        if buffers is None:
+            buffers = {}
+            self._whole_kda_metadata_buffers = buffers
+        key = (batch_size, rows[0].device)
+        buffer = buffers.get(key)
+        if buffer is None:
             buffer = rows[0].new_empty((3, batch_size), dtype=torch.int32)
-            self._whole_kda_metadata = buffer
+            buffers[key] = buffer
         for index, row in enumerate(rows):
             buffer[index, :count].copy_(row)
         buffer[:, count:].zero_()

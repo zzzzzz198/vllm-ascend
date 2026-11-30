@@ -139,6 +139,16 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
         assert draft_inner.embed_tokens is target.embed_tokens
 
 
+def test_whole_kda_workspace_pool_is_shared_by_layers():
+    layers = [SimpleNamespace(self_attn=SimpleNamespace(_whole_kda_workspaces={})) for _ in range(2)]
+    layers.append(SimpleNamespace(self_attn=SimpleNamespace()))
+
+    workspaces = Glm5NextModel._share_whole_kda_workspaces(layers)
+
+    assert all(layer.self_attn._whole_kda_workspaces is workspaces for layer in layers[:2])
+    assert "_whole_kda_workspaces" not in vars(layers[2].self_attn)
+
+
 @pytest.mark.parametrize("mhc", [True, False])
 def test_make_empty_intermediate_tensors_matches_pp_payload(mhc):
     model = _stub_model(mhc=mhc)

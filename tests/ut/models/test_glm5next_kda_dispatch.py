@@ -176,15 +176,12 @@ def test_whole_kda_reuses_workspace_and_preserves_output_projection(monkeypatch,
     output_buffer = torch.empty_like(hidden) if with_output_buffer else None
 
     results = [layer._forward_whole_kda(hidden, metadata, output_buffer) for _ in range(2)]
-    small_hidden = torch.zeros(6, 4, dtype=torch.bfloat16)
-    small_metadata = torch.zeros(3, 1, dtype=torch.int32)
-    layer._forward_whole_kda(small_hidden, small_metadata, None)
 
     layer._whole_kda.allocate.assert_called_once_with(hidden, fuse_output=False)
-    assert layer._whole_kda.call_count == 3
-    assert all(call.args[2] is workspace for call in layer._whole_kda.call_args_list)
-    assert layer.o_proj.call_count == 3
-    assert events == ["load", "compute", "save"] * 3
+    assert layer._whole_kda.call_count == 2
+    assert all(call.args == (hidden, metadata, workspace) for call in layer._whole_kda.call_args_list)
+    assert layer.o_proj.call_count == 2
+    assert events == ["load", "compute", "save"] * 2
     info_once.assert_called_with("WholeKDA active: layer=%s path=TileLang prefix with native o_proj.", "whole")
     if with_output_buffer:
         assert results == [None, None]
