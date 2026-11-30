@@ -650,7 +650,9 @@ class NPUModelRunner(GPUModelRunner):
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+        from vllm_ascend.ops.fused_moe.moe_comm_method import shutdown_moe_comm_methods
 
+        shutdown_moe_comm_methods()
         expert_offload.shutdown(self)
 
         model = getattr(self, "model", None)
@@ -893,7 +895,7 @@ class NPUModelRunner(GPUModelRunner):
                 mc2_tokens_capacity is not None
                 and profile_tokens > mc2_tokens_capacity
                 and select_moe_comm_method(mc2_tokens_capacity, self.vllm_config)
-                in {MoECommType.MC2, MoECommType.FUSED_MC2}
+                in {MoECommType.MC2, MoECommType.FUSED_MC2, MoECommType.DEEPEP}
             ):
                 # Use a call-scoped bypass because skip_compiled would require runner-specific ForwardContext plumbing.
                 with disable_compilation(self.get_model()):

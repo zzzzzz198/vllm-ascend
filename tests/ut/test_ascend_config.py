@@ -1897,6 +1897,204 @@ class TestUpstreamConfigCompatibility(TestBase):
         self.assertEqual(config.get_mc2_comm_alg(), "fullmesh_v1")
 
 
+class TestDeepEPConfig(TestBase):
+    @staticmethod
+    def _clean_up(func):
+        def wrapper(*args, **kwargs):
+            clear_ascend_config()
+            clear_enable_sp()
+            try:
+                func(*args, **kwargs)
+            finally:
+                clear_ascend_config()
+                clear_enable_sp()
+
+        return wrapper
+
+    @staticmethod
+    def _make_vllm_config():
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                architectures=["Glm5NextForCausalLM"],
+                hf_text_config=SimpleNamespace(model_type="glm5_next_text"),
+                enforce_eager=True,
+                enable_sleep_mode=False,
+            ),
+            parallel_config=SimpleNamespace(
+                enable_expert_parallel=True,
+                world_size_across_dp=8,
+                pipeline_parallel_size=1,
+            ),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+            speculative_config=None,
+            lora_config=None,
+            quant_config=SimpleNamespace(quant_description={"model.layers.0.mlp.experts.down_proj": "W8A8_MXFP8"}),
+        )
+
+    def _validate_deepep(self, vllm_config, device_type=AscendDeviceType.A5, **config_kwargs):
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            moe_comm_backend="deepep",
+            **config_kwargs,
+        )
+        with (
+            patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=object()),
+            patch(
+                "vllm_ascend.ascend_config.get_current_hardware_profile",
+                return_value=get_hardware_profile(device_type),
+            ),
+        ):
+            config._validate_deepep_backend(vllm_config)
+        return config
+
+    @_clean_up
+    def test_moe_comm_backend_default_skips_deepep_validation(self):
+        config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+
+        self.assertEqual(config.moe_comm_backend, "default")
+        with patch("vllm_ascend.ascend_config.importlib.util.find_spec") as mock_find_spec:
+            config._validate_deepep_backend(SimpleNamespace())
+        mock_find_spec.assert_not_called()
+
+    @_clean_up
+    def test_moe_comm_backend_rejects_unknown_backend(self):
+        with self.assertRaises(ValueError):
+            AscendConfig(
+                sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                moe_comm_backend="deep_ep",
+            )
+
+    @_clean_up
+    def test_deepep_requires_package(self):
+        config = AscendConfig(
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            moe_comm_backend="deepep",
+        )
+        with (
+            patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
+            self.assertRaisesRegex(ImportError, "ascend-deepep package"),
+        ):
+            config._validate_deepep_backend(self._make_vllm_config())
+
+    @_clean_up
+    def test_deepep_rejects_a2_and_a3(self):
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with (
+                self.subTest(device_type=device_type),
+                self.assertRaisesRegex(ValueError, "supported only on A5"),
+            ):
+                self._validate_deepep(self._make_vllm_config(), device_type=device_type)
+
+    @_clean_up
+    def test_deepep_rejects_other_models(self):
+        vllm_config = self._make_vllm_config()
+        vllm_config.model_config.architectures = ["DeepseekV3ForCausalLM"]
+        vllm_config.model_config.hf_text_config.model_type = "deepseek_v3"
+
+        with self.assertRaisesRegex(ValueError, "supported only for GLM-5.3 Flash"):
+            self._validate_deepep(vllm_config)
+
+    @_clean_up
+    def test_deepep_accepts_a5_glm_configurations(self):
+        for architecture, model_type in (
+            ("Glm5NextForCausalLM", "glm5_next"),
+            ("Glm5NextForConditionalGeneration", "glm5_next_text"),
+        ):
+            with self.subTest(architecture=architecture, model_type=model_type):
+                vllm_config = self._make_vllm_config()
+                vllm_config.model_config.architectures = [architecture]
+                vllm_config.model_config.hf_text_config.model_type = model_type
+
+                config = self._validate_deepep(vllm_config)
+
+                self.assertEqual(config.moe_comm_backend, "deepep")
+
+    @_clean_up
+    def test_deepep_validates_mtp_draft_model(self):
+        vllm_config = self._make_vllm_config()
+        draft_model_config = SimpleNamespace(
+            architectures=["Glm5NextMTPModel"],
+            hf_text_config=SimpleNamespace(model_type="glm5_next_mtp"),
+        )
+        vllm_config.speculative_config = SimpleNamespace(draft_model_config=draft_model_config)
+
+        self._validate_deepep(vllm_config)
+
+        draft_model_config.architectures = ["DeepseekV3ForCausalLM"]
+        draft_model_config.hf_text_config.model_type = "deepseek_v3"
+        with self.assertRaisesRegex(ValueError, "GLM-5.3 Flash MTP draft model"):
+            self._validate_deepep(vllm_config)
+
+    @_clean_up
+    def test_deepep_requires_ep_size_between_2_and_128(self):
+        vllm_config = self._make_vllm_config()
+        vllm_config.parallel_config.enable_expert_parallel = False
+        with self.assertRaisesRegex(ValueError, "requires expert parallelism"):
+            self._validate_deepep(vllm_config)
+
+        for world_size in (1, 256):
+            vllm_config = self._make_vllm_config()
+            vllm_config.parallel_config.world_size_across_dp = world_size
+            with self.subTest(world_size=world_size), self.assertRaisesRegex(ValueError, r"EP size in \[2, 128\]"):
+                self._validate_deepep(vllm_config)
+
+        for world_size in (2, 128):
+            vllm_config = self._make_vllm_config()
+            vllm_config.parallel_config.world_size_across_dp = world_size
+            with self.subTest(world_size=world_size):
+                self._validate_deepep(vllm_config)
+
+    @_clean_up
+    def test_deepep_rejects_fused_mc2(self):
+        for fused_mc2_mode in (1, 2, 3):
+            with (
+                self.subTest(fused_mc2_mode=fused_mc2_mode),
+                self.assertRaisesRegex(ValueError, "cannot be combined with enable_fused_mc2"),
+            ):
+                self._validate_deepep(self._make_vllm_config(), enable_fused_mc2=fused_mc2_mode)
+
+    @_clean_up
+    def test_deepep_rejects_lora_and_sleep_mode(self):
+        for restriction in ("lora", "sleep"):
+            vllm_config = self._make_vllm_config()
+            if restriction == "lora":
+                vllm_config.lora_config = SimpleNamespace()
+                message = "does not support LoRA"
+            else:
+                vllm_config.model_config.enable_sleep_mode = True
+                message = "does not support sleep mode"
+            with self.subTest(restriction=restriction), self.assertRaisesRegex(ValueError, message):
+                self._validate_deepep(vllm_config)
+
+    @_clean_up
+    def test_deepep_rejects_graph_execution(self):
+        for enforce_eager, cudagraph_mode in (
+            (False, CUDAGraphMode.NONE),
+            (True, CUDAGraphMode.PIECEWISE),
+            (True, CUDAGraphMode.FULL),
+        ):
+            vllm_config = self._make_vllm_config()
+            vllm_config.model_config.enforce_eager = enforce_eager
+            vllm_config.compilation_config.cudagraph_mode = cudagraph_mode
+            with (
+                self.subTest(enforce_eager=enforce_eager, cudagraph_mode=cudagraph_mode),
+                self.assertRaisesRegex(ValueError, "requires eager execution without ACL graph capture"),
+            ):
+                self._validate_deepep(vllm_config)
+
+    @_clean_up
+    def test_deepep_rejects_non_mxfp8_quantization(self):
+        for quant_config in (
+            None,
+            SimpleNamespace(quant_description={"model.layers.0.mlp.experts.down_proj": "W8A8_DYNAMIC"}),
+            SimpleNamespace(quant_description={"model.layers.0.mlp.experts.down_proj": "W8A8"}),
+        ):
+            vllm_config = self._make_vllm_config()
+            vllm_config.quant_config = quant_config
+            with self.subTest(quant_config=quant_config), self.assertRaisesRegex(ValueError, "only W8A8 MXFP8"):
+                self._validate_deepep(vllm_config)
+
+
 class TestTopLevelSwitchTypeValidation(TestBase):
     """Verify @config migration gives top-level AscendConfig switches type validation.
 

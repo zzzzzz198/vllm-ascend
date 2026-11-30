@@ -43,6 +43,7 @@ from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEAllGatherCombineMetadata,
     MoEAllToAllCombineMetadata,
+    MoEDeepEPCombineMetadata,
     MoEMC2CombineMetadata,
     MoETokenDispatchInput,
     MoETokenDispatchOutput,
@@ -796,4 +797,114 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
             restore_shape=combine_metadata.hidden_shape_before_permute,
         )
         output = output.view(combine_metadata.hidden_shape)
+        return output
+
+
+_DEEP_EP_LOW_LATENCY_WORKSPACE_BYTES = 8 << 30
+_DEEP_EP_LOW_LATENCY_EP_SIZES = frozenset({16, 32, 64, 128, 256})
+
+
+def _create_deepep_buffer(group, num_bytes, max_num_tokens_per_rank, hidden_dim, top_k):
+    from deep_ep import ElasticBuffer
+
+    return ElasticBuffer(
+        group=group,
+        num_bytes=num_bytes,
+        num_max_tokens_per_rank=max_num_tokens_per_rank,
+        hidden=hidden_dim,
+        num_topk=top_k,
+        explicitly_destroy=True,
+    )
+
+
+class TokenDispatcherWithDeepEP(MoETokenDispatcher[MoEDeepEPCombineMetadata]):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.num_local_experts = int(kwargs.get("num_local_experts", 0))
+        self.hidden_dim = int(kwargs["hidden_dim"])
+        self.max_num_tokens_per_rank = int(kwargs["max_num_tokens_per_rank"])
+        if self.num_local_experts <= 0:
+            raise ValueError("DeepEP requires at least one local expert.")
+        self.buffer = None
+
+    def _get_buffer(self):
+        if self.buffer is None:
+            use_low_latency = self.max_num_tokens_per_rank <= 256 and self.ep_size in _DEEP_EP_LOW_LATENCY_EP_SIZES
+            num_bytes = _DEEP_EP_LOW_LATENCY_WORKSPACE_BYTES if use_low_latency else None
+            self.buffer = _create_deepep_buffer(
+                self.ep_group,
+                num_bytes,
+                self.max_num_tokens_per_rank,
+                self.hidden_dim,
+                self.top_k,
+            )
+        return self.buffer
+
+    def close(self) -> None:
+        if self.buffer is not None:
+            self.buffer.destroy()
+            self.buffer = None
+
+    def _get_group_list(self, handle, topk_ids: torch.Tensor) -> torch.Tensor:
+        counts = handle.num_recv_tokens_per_expert_list
+        if counts is not None:
+            return torch.tensor(counts, dtype=torch.int64, device=topk_ids.device)
+
+        global_counts = torch.histc(
+            topk_ids.to(torch.float32),
+            bins=self.num_experts,
+            min=0,
+            max=self.num_experts - 1,
+        ).to(torch.int64)
+        torch.distributed.all_reduce(global_counts, group=self.ep_group)
+        start = self.ep_rank * self.num_local_experts
+        return global_counts[start : start + self.num_local_experts].contiguous()
+
+    def token_dispatch(self, token_dispatch_input: MoETokenDispatchInput):
+        if token_dispatch_input.quant.quant_type is not QuantType.W8A8MXFP:
+            raise ValueError("DeepEP currently supports only W8A8 MXFP8 routed experts.")
+        hidden_states = token_dispatch_input.hidden_states
+        if hidden_states.dtype is not torch.bfloat16 or hidden_states.ndim != 2:
+            raise ValueError("DeepEP requires two-dimensional BF16 hidden states.")
+        num_tokens, hidden_dim = hidden_states.shape
+        if not 0 < num_tokens <= self.max_num_tokens_per_rank or hidden_dim != self.hidden_dim:
+            raise ValueError(
+                f"DeepEP received input shape {tuple(hidden_states.shape)}, expected [1.."
+                f"{self.max_num_tokens_per_rank}, {self.hidden_dim}]."
+            )
+
+        topk_ids = token_dispatch_input.topk_ids.to(torch.int64)
+        topk_weights = token_dispatch_input.topk_weights.to(torch.float32)
+        mc2_mask = token_dispatch_input.routing.mc2_mask
+        if mc2_mask is not None:
+            valid_tokens = mc2_mask.to(torch.bool).unsqueeze(-1)
+            topk_ids = topk_ids.masked_fill(~valid_tokens, -1)
+            topk_weights = topk_weights.masked_fill(~valid_tokens, 0)
+
+        recv_x, _, recv_weights, handle, event = self._get_buffer().dispatch(
+            hidden_states.contiguous(),
+            topk_idx=topk_ids.contiguous(),
+            topk_weights=topk_weights.contiguous(),
+            num_experts=self.num_experts,
+            do_expand=True,
+        )
+        if event is not None:
+            event.current_stream_wait()
+        return MoETokenDispatchOutput(
+            hidden_states=recv_x,
+            group_list=self._get_group_list(handle, topk_ids),
+            group_list_type=1,
+            combine_metadata=MoEDeepEPCombineMetadata(handle=handle),
+            topk_scales=recv_weights,
+        )
+
+    def token_combine(self, hidden_states, combine_metadata, bias=None):
+        if bias is not None:
+            raise ValueError("DeepEP combine does not support bias.")
+        output, _, event = self._get_buffer().combine(
+            hidden_states.contiguous(),
+            combine_metadata.handle,
+        )
+        if event is not None:
+            event.current_stream_wait()
         return output

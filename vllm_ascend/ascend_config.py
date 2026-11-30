@@ -536,6 +536,7 @@ class AscendConfig:
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
+            "moe_comm_backend": "default",
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
             "mlapo_keep_prefill_weights": false,
@@ -695,6 +696,7 @@ class AscendConfig:
     mc2_comm_alg: Literal["", "fullmesh", "hierarchy", "fullmesh_v2"] = ""
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
+    moe_comm_backend: Literal["default", "deepep"] = "default"
     enable_fused_mc2: int = 0
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
@@ -1019,6 +1021,7 @@ class AscendConfig:
         enable_sp_by_pass = False
         self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
 
+        self._validate_deepep_backend(vc)
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
 
@@ -1067,6 +1070,43 @@ class AscendConfig:
         return bool(
             getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
         )
+
+    def _validate_deepep_backend(self, vllm_config: VllmConfig) -> None:
+        if self.moe_comm_backend == "default":
+            return
+        if importlib.util.find_spec("deep_ep") is None:
+            raise ImportError("moe_comm_backend='deepep' requires the ascend-deepep package.")
+        if not get_current_hardware_profile().supports(HardwareCapability.DEEPEP_MOE_COMM):
+            raise ValueError("moe_comm_backend='deepep' is supported only on A5.")
+
+        from vllm_ascend.ascend_forward_context import is_deepep_model_supported
+
+        model_config = vllm_config.model_config
+        if not is_deepep_model_supported(model_config):
+            raise ValueError("moe_comm_backend='deepep' is supported only for GLM-5.3 Flash.")
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_model_config = getattr(speculative_config, "draft_model_config", None)
+        if draft_model_config is not None and not is_deepep_model_supported(draft_model_config, is_draft=True):
+            raise ValueError("DeepEP requires a GLM-5.3 Flash MTP draft model.")
+        if not vllm_config.parallel_config.enable_expert_parallel:
+            raise ValueError("DeepEP requires expert parallelism.")
+        ep_size = vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
+        if not 2 <= ep_size <= 128:
+            raise ValueError(f"DeepEP requires an EP size in [2, 128], got {ep_size}.")
+        if self.enable_fused_mc2:
+            raise ValueError("DeepEP cannot be combined with enable_fused_mc2; set enable_fused_mc2 to 0.")
+        if getattr(vllm_config, "lora_config", None) is not None:
+            raise ValueError("DeepEP does not support LoRA.")
+        if getattr(model_config, "enable_sleep_mode", False):
+            raise ValueError("DeepEP does not support sleep mode.")
+
+        from vllm.config import CUDAGraphMode
+
+        if not model_config.enforce_eager or vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+            raise ValueError("DeepEP currently requires eager execution without ACL graph capture.")
+        quant_description = getattr(getattr(vllm_config, "quant_config", None), "quant_description", None) or {}
+        if "W8A8_MXFP8" not in quant_description.values():
+            raise ValueError("DeepEP currently supports only W8A8 MXFP8 routed experts.")
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:
         from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile

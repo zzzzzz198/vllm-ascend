@@ -38,6 +38,7 @@ _TP_SHARDED_COMM_TYPES = frozenset(
         MoECommType.ALLTOALL,
         MoECommType.MC2,
         MoECommType.FUSED_MC2,
+        MoECommType.DEEPEP,
     }
 )
 
