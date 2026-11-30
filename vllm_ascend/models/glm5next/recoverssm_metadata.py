@@ -100,7 +100,8 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         metadata.non_spec_decode_metadata = None
         metadata.spec_decode_metadata = None
         if metadata.num_spec_decodes:
-            self._stage_spec(metadata, m.num_reqs)
+            whole_kda_accepted = metadata.num_accepted_tokens
+            staged = self._stage_spec(metadata, m.num_reqs)
             state_indices = metadata.spec_state_indices_tensor[:, 0]
             starts = metadata.spec_query_start_loc
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
@@ -111,6 +112,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
                 ),
                 actual_seq_lengths=None,
             )
+            self._attach_whole_kda_metadata(metadata, m.num_reqs, staged, whole_kda_accepted)
         if metadata.num_prefills:
             chunk = self._build_prefill_chunk_metadata(m, metadata, num_decode_draft_tokens_cpu)
             metadata.non_spec_prefill_metadata = GDNPrefillMetadata(
@@ -138,6 +140,26 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
                 ),
                 actual_seq_lengths=_build_actual_seq_lengths(starts, metadata.num_decodes),
             )
+
+    def _attach_whole_kda_metadata(self, metadata, batch_size, staged, accepted):
+        count = metadata.num_spec_decodes
+        conv = metadata.spec_decode_metadata.spec_causal_conv1d
+        rows = (
+            conv.cache_indices[:count].reshape(-1),
+            metadata.spec_state_indices_tensor[:count, 0],
+            accepted[:count],
+        )
+        if not staged:
+            metadata.whole_kda = torch.stack(rows).to(dtype=torch.int32).contiguous()
+            return
+        buffer = getattr(self, "_whole_kda_metadata", None)
+        if buffer is None or buffer.shape != (3, batch_size) or buffer.device != rows[0].device:
+            buffer = rows[0].new_empty((3, batch_size), dtype=torch.int32)
+            self._whole_kda_metadata = buffer
+        for index, row in enumerate(rows):
+            buffer[index, :count].copy_(row)
+        buffer[:, count:].zero_()
+        metadata.whole_kda = buffer
 
     def _build_prefill_chunk_metadata(self, m, metadata, num_decode_draft_tokens_cpu):
         # Remove decode rows and rebase prefill offsets before building chunk metadata.
@@ -172,7 +194,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             # State rows use max_num_seqs; offset/acceptance rows use the capture limit.
             or batch_size > min(self.spec_state_indices_tensor.shape[0], self.decode_cudagraph_max_bs)
         ):
-            return
+            return False
         # TODO: Fuse staging with an Ascend Triton kernel; upstream currently requires CUDA tensors.
         count = metadata.num_spec_decodes
         states = self.spec_state_indices_tensor[:batch_size]
@@ -191,6 +213,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             state_indices=states,
             query_start_loc=starts,
         )
+        return True
 
 
 class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):

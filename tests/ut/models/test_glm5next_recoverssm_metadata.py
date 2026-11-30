@@ -174,6 +174,50 @@ def test_graph_staging_reuses_addresses_and_clears_prior_rows():
         ]
 
 
+def test_whole_kda_metadata_reuses_graph_buffer_and_zeroes_padding():
+    builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
+    builder.use_full_cuda_graph = True
+    builder.decode_cudagraph_max_bs = 24
+    builder.spec_state_indices_tensor = torch.full((4, 1), 99, dtype=torch.int32)
+    builder.spec_query_start_loc = torch.full((25,), 99, dtype=torch.int32)
+    builder.num_accepted_tokens = torch.full((24,), 99, dtype=torch.int32)
+
+    def metadata_for(blocks, accepted):
+        states = torch.tensor(blocks, dtype=torch.int32).reshape(-1, 1)
+        starts = torch.arange(len(blocks) + 1, dtype=torch.int32) * 6
+        accepted = torch.tensor(accepted, dtype=torch.int32)
+        return SimpleNamespace(
+            num_spec_decodes=len(blocks),
+            num_spec_decode_tokens=len(blocks) * 6,
+            num_prefills=0,
+            num_decodes=0,
+            spec_state_indices_tensor=states,
+            spec_query_start_loc=starts,
+            num_accepted_tokens=accepted,
+            recoverssm_commit=KDARecoverSSMCommitMetadata(states, starts, None, None),
+        )
+
+    first = metadata_for([3, 1], [6, 2])
+    builder._build_conv_metadata(SimpleNamespace(num_reqs=4), first, None)
+    address = first.whole_kda.data_ptr()
+    assert first.whole_kda.shape == (3, 4)
+    assert first.whole_kda.dtype == torch.int32
+    assert first.whole_kda[:, :2].tolist() == [[3, 1], [3, 1], [6, 2]]
+    assert first.whole_kda[:, 2:].count_nonzero().item() == 0
+
+    second = metadata_for([2], [4])
+    builder._build_conv_metadata(SimpleNamespace(num_reqs=4), second, None)
+    assert second.whole_kda.data_ptr() == address
+    assert second.whole_kda[:, 0].tolist() == [2, 2, 4]
+    assert second.whole_kda[:, 1:].count_nonzero().item() == 0
+
+    eager = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
+    eager.use_full_cuda_graph = False
+    actual = metadata_for([5, 7], [1, 3])
+    eager._build_conv_metadata(SimpleNamespace(num_reqs=2), actual, None)
+    assert actual.whole_kda.tolist() == [[5, 7], [5, 7], [1, 3]]
+
+
 @pytest.mark.parametrize(
     "batch,count,state_capacity,capture_capacity",
     [

@@ -2,7 +2,7 @@
 
 The fused operator lives in [vllm_ascend/ops/tilelang/kda.py](../../../vllm_ascend/ops/tilelang/kda.py). Import it with `from vllm_ascend.ops.tilelang.kda import WholeKDA`. The benchmark entry points retain their existing call signatures.
 
-### Optimized single-launch TileLang QKV-to-O replay
+## Optimized single-launch TileLang QKV-to-O replay
 
 Each request verifies six tokens with ReplaySSM. Every optimized batch from 1 to 50 recorded one device compute task per invocation, with 11 device-time samples per batch on each board. The baseline is the previously published multi-kernel TileLang path.
 
@@ -24,7 +24,6 @@ For six-token BF16 verification with 64 heads of width 128 and a hidden size of 
 The current public `WholeKDA(layer)` entry point uses the optimized kernel reported above. To verify the current code with a captured replay fixture, run `python verify_whole_kda.py --trace trace.pt --out checked.json --batches 1,10,50 --stress 4`. For use from a caller, construct `fused = WholeKDA(layer)` after binding the paged cache, then call `out = fused(hidden_states, metadata)`. Each verification call dispatches one device kernel. The default serving path and the earlier middle-kernel benchmark are separately available.
 
 [Device timing and numerical checks for batches 1–50](mtp5-whole-kda-device-b1-50.csv) · [Per-invocation timing samples](whole-kda-device-evidence.json)
-
 
 Compare unfused and TileLang KDA verification on Ascend950DT_9581 (850E) and Ascend950PR_958b (850). The six-token fixture also reports the original fused schedule.
 Install torch-npu, fla-npu, vllm-ascend, CANN 9.2.1 and TileLang with the Ascend mixed Cube/Vector backend.

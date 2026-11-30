@@ -89,6 +89,23 @@ def test_context_binds_normalized_key_record(monkeypatch, key_gate_dtype):
     assert not context.is_bound_to(layers)
 
 
+def test_context_uses_raw_gate_records_for_whole_kda():
+    layers = [make_layer(), make_layer()]
+    for layer in layers:
+        records = layer.recoverssm_records
+        records.decay_cache = torch.empty_like(records.correction, dtype=torch.bfloat16)
+        records.normalized_key_cache = torch.empty_like(records.decay_cache)
+        layer.recoverssm_store_raw_gate = True
+
+    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
+
+    assert context.decay_base_addrs is None
+    assert context.normalized_key_base_addrs is None
+    layers[0].recoverssm_store_raw_gate = False
+    with pytest.raises(ValueError, match="uniform raw-gate"):
+        recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
+
+
 def test_context_rejects_mixed_layout_and_insufficient_scratch():
     layer = make_layer()
     layer.kv_cache = (*layer.kv_cache, torch.zeros(1))

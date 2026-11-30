@@ -3,6 +3,7 @@
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
 from dataclasses import replace
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
@@ -428,13 +429,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
+        whole_kda_device = (
+            hasattr(torch, "npu")
+            and torch.npu.is_available()
+            and torch.npu.get_device_name(torch.npu.current_device()) == "Ascend950DT_9581"
+        )
         self._pad_verify_projection = (
             self.use_recoverssm
             and num_spec == 5
             and self.tp_size == 1
             and self.hidden_size == 4096
             and self.num_heads == 64
-            and torch.npu.get_device_name(torch.npu.current_device()) == "Ascend950DT_9581"
+            and whole_kda_device
         )
         projection_tp_size = self.tp_size
         merged_linear_kwargs = {}
@@ -549,6 +555,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        tilelang_available = find_spec("tilelang") is not None
+        self._whole_kda_eligible = self._pad_verify_projection and self.projection_tp is None and tilelang_available
+        if self._pad_verify_projection and self.projection_tp is None and not tilelang_available:
+            logger.warning_once(
+                "WholeKDA fallback: TileLang is unavailable; GLM KDA verification uses the native path."
+            )
+        self._whole_kda = None
+        self._whole_kda_workspaces = {}
+        self.recoverssm_store_raw_gate = self._whole_kda_eligible
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -570,6 +585,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        if getattr(self, "_whole_kda", None) is not None:
+            self._whole_kda.refresh_weights(self)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -599,6 +616,59 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return output
         return torch.ops.vllm.glm5next_kda_forward(hidden_states, self.prefix)
 
+    def _whole_kda_fallback(self, reason):
+        logger.info_once(
+            "WholeKDA fallback: layer=%s reason=%s; using native KDA path.",
+            getattr(self, "prefix", "<unknown>"),
+            reason,
+        )
+        return None
+
+    def _get_whole_kda_metadata(self, hidden_states, attn_metadata):
+        if not getattr(self, "_whole_kda_eligible", False) or not isinstance(attn_metadata, GDNAttentionMetadata):
+            return None
+        rows = hidden_states.size(0)
+        if rows == 0 or rows % 6:
+            return self._whole_kda_fallback("token rows are not a non-empty multiple of six")
+        if attn_metadata.num_actual_tokens != attn_metadata.num_spec_decodes * 6:
+            return self._whole_kda_fallback("verify length is not six tokens per request")
+        if attn_metadata.num_spec_decodes <= 0:
+            return self._whole_kda_fallback("no speculative verify requests")
+        if attn_metadata.num_prefills or attn_metadata.num_decodes:
+            return self._whole_kda_fallback("mixed prefill or ordinary-decode batch")
+        if attn_metadata.spec_state_indices_tensor is None or attn_metadata.spec_decode_metadata is None:
+            return self._whole_kda_fallback("speculative scheduler metadata is incomplete")
+        non_spec = attn_metadata.non_spec_token_indx
+        if non_spec is not None and non_spec.numel() != 0:
+            return self._whole_kda_fallback("mixed speculative and non-speculative tokens")
+        metadata = getattr(attn_metadata, "whole_kda", None)
+        if metadata is None:
+            return self._whole_kda_fallback("WholeKDA scheduler metadata is unavailable")
+        if metadata.shape != (3, rows // 6):
+            return self._whole_kda_fallback("WholeKDA scheduler metadata has an incompatible shape")
+        return metadata
+
+    def _forward_whole_kda(self, hidden_states, metadata, output_buffer):
+        if self._whole_kda is None:
+            from vllm_ascend.ops.tilelang.kda import WholeKDA
+
+            self._whole_kda = WholeKDA(self, fuse_output=False)
+        rows = hidden_states.size(0)
+        workspace = self._whole_kda_workspaces.get(rows)
+        if workspace is None:
+            workspace = self._whole_kda.allocate(hidden_states)
+            self._whole_kda_workspaces[rows] = workspace
+        wait_for_kv_layer_from_connector(self.prefix)
+        record_attention_compute_start()
+        normalized = self._whole_kda(hidden_states, metadata, workspace)
+        logger.info_once("WholeKDA active: layer=%s path=TileLang prefix with native o_proj.", self.prefix)
+        maybe_save_kv_layer_to_connector(self.prefix, [])
+        output = self.o_proj(normalized)[0]
+        if output_buffer is None:
+            return output
+        output_buffer.copy_(output)
+        return None
+
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
@@ -615,6 +685,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
             hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
+        whole_kda_metadata = self._get_whole_kda_metadata(hidden_states, attn_metadata)
+        if whole_kda_metadata is not None:
+            return self._forward_whole_kda(hidden_states, whole_kda_metadata, output_buffer)
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -629,7 +702,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
             projection_input = hidden_states
             if (
-                self._pad_verify_projection
+                getattr(self, "_pad_verify_projection", False)
                 and num_tokens in (36, 42, 48)
                 and isinstance(attn_metadata, GDNAttentionMetadata)
                 and attn_metadata.num_actual_tokens == num_tokens
@@ -873,7 +946,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    store_raw_gate=records.decay_cache is None,
+                    store_raw_gate=getattr(self, "recoverssm_store_raw_gate", False) or records.decay_cache is None,
                 )
             else:
                 spec_output = recurrent_kda(

@@ -80,6 +80,117 @@ def test_projection_tp_all_empty_skips_core_and_output(monkeypatch, needs_output
         assert result is not None and result.shape == hidden.shape
 
 
+def _whole_kda_metadata():
+    metadata = object.__new__(model_kda.GDNAttentionMetadata)
+    for name, value in dict(
+        pcp_context=None,
+        num_actual_tokens=12,
+        num_spec_decodes=2,
+        num_prefills=0,
+        num_decodes=0,
+        spec_state_indices_tensor=torch.tensor([[3], [4]], dtype=torch.int32),
+        spec_decode_metadata=SimpleNamespace(),
+        non_spec_token_indx=None,
+        whole_kda=torch.zeros(3, 2, dtype=torch.int32),
+    ).items():
+        setattr(metadata, name, value)
+    return metadata
+
+
+def test_whole_kda_fast_path_bypasses_native_projection(monkeypatch):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "whole"
+    layer._whole_kda_eligible = True
+    layer.projection_tp = None
+    metadata = _whole_kda_metadata()
+    monkeypatch.setattr(
+        model_kda,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+    )
+    layer._forward_whole_kda = Mock(return_value="fused")
+    hidden = torch.zeros(12, 4)
+
+    assert layer._forward(hidden, None) == "fused"
+    layer._forward_whole_kda.assert_called_once_with(hidden, metadata.whole_kda, None)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("num_spec_decodes", 0),
+        ("num_prefills", 1),
+        ("num_decodes", 1),
+        ("non_spec_token_indx", torch.tensor([0])),
+        ("whole_kda", torch.zeros(3, 1, dtype=torch.int32)),
+    ],
+)
+def test_whole_kda_rejects_ineligible_metadata(field, value):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    layer._whole_kda_eligible = True
+    metadata = _whole_kda_metadata()
+    setattr(metadata, field, value)
+    if field == "num_spec_decodes":
+        metadata.num_actual_tokens = 0
+    assert layer._get_whole_kda_metadata(torch.zeros(12, 4), metadata) is None
+
+
+def test_whole_kda_logs_fallback_reason(monkeypatch):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    layer._whole_kda_eligible = True
+    layer.prefix = "whole"
+    metadata = _whole_kda_metadata()
+    metadata.num_prefills = 1
+    info_once = Mock()
+    monkeypatch.setattr(model_kda.logger, "info_once", info_once)
+
+    assert layer._get_whole_kda_metadata(torch.zeros(12, 4), metadata) is None
+    info_once.assert_called_once_with(
+        "WholeKDA fallback: layer=%s reason=%s; using native KDA path.",
+        "whole",
+        "mixed prefill or ordinary-decode batch",
+    )
+
+
+@pytest.mark.parametrize("with_output_buffer", [False, True])
+def test_whole_kda_reuses_workspace_and_preserves_output_projection(monkeypatch, with_output_buffer):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "whole"
+    normalized = torch.arange(48, dtype=torch.bfloat16).reshape(12, 4)
+    workspace = (object(), object(), object(), object())
+    layer._whole_kda = Mock()
+    layer._whole_kda.allocate.return_value = workspace
+    layer._whole_kda.return_value = normalized
+    layer._whole_kda_workspaces = {}
+    layer.o_proj = Mock(side_effect=lambda value: (value * 2, None))
+    events = []
+    info_once = Mock()
+    monkeypatch.setattr(model_kda.logger, "info_once", info_once)
+    monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda prefix: events.append("load"))
+    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: events.append("compute"))
+    monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *args: events.append("save"))
+    hidden = torch.zeros(12, 4, dtype=torch.bfloat16)
+    metadata = torch.zeros(3, 2, dtype=torch.int32)
+    output_buffer = torch.empty_like(hidden) if with_output_buffer else None
+
+    results = [layer._forward_whole_kda(hidden, metadata, output_buffer) for _ in range(2)]
+
+    layer._whole_kda.allocate.assert_called_once_with(hidden)
+    assert layer._whole_kda.call_count == 2
+    assert all(call.args == (hidden, metadata, workspace) for call in layer._whole_kda.call_args_list)
+    assert layer.o_proj.call_count == 2
+    assert events == ["load", "compute", "save"] * 2
+    info_once.assert_called_with("WholeKDA active: layer=%s path=TileLang prefix with native o_proj.", "whole")
+    if with_output_buffer:
+        assert results == [None, None]
+        torch.testing.assert_close(output_buffer, normalized * 2)
+    else:
+        torch.testing.assert_close(results[0], normalized * 2)
+        torch.testing.assert_close(results[1], normalized * 2)
+
+
 def test_glm_kda_backend_declares_pcp_support() -> None:
     backend = model_kda.Glm5NextLinearAttention.get_attn_backend(None)
 

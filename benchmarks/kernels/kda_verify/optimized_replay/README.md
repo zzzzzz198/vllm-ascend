@@ -4,7 +4,7 @@ The fused operator lives in [vllm_ascend/ops/tilelang/kda.py](../../../../vllm_a
 
 The BF16 kernel processes six verification tokens per request from QKV projection through output projection. The CSV includes the unfused path (不融合), cannbotDSL, the published multi-kernel TileLang path, the first single-kernel measurement, and the optimized kernel. Positive savings indicate a latency reduction from the published multi-kernel path. Each optimized point is the median of 11 device tasks. Model weights are packed before timing.
 
-### Atlas 850E batch 1–80 sweep
+## Atlas 850E batch 1–80 sweep
 
 At batch 10, 30 Cube cores handle QKV while two compute the low-rank gate projections. Vector cores synchronize before consuming the projected values. During replay, Cube stages checkpoint tiles and five output-weight panels in L1. The specialization runs on Ascend950DT_9581 with ten six-token requests.
 

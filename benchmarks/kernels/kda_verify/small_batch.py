@@ -357,9 +357,9 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                             ss = T.simd.vdupv(
                                 T.simd.vadd(T.simd.vcadd(T.simd.vmul(rr0, rr0)), T.simd.vcadd(T.simd.vmul(rr1, rr1)))
                             )
-                            onef = T.simd.vdup(T.float32(1), "float32")
+                            unity = T.simd.vdup(T.float32(1), "float32")
                             inv = T.simd.vdiv(
-                                onef,
+                                unity,
                                 T.simd.vsqrt(
                                     T.simd.vadds(T.simd.vmuls(ss, T.float32(1 / D)), T.float32(c.eps)),
                                     precision=sfu_precision,
@@ -376,12 +376,12 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                                 gw1 = T.simd.vld(gatef[t, D + 64])
                                 yy0 = T.simd.vdiv(
                                     T.simd.vmul(T.simd.vmul(rr0, inv), T.simd.vld(nwf[0])),
-                                    T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
+                                    T.simd.vadd(unity, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
                                     precision=sfu_precision,
                                 )
                                 yy1 = T.simd.vdiv(
                                     T.simd.vmul(T.simd.vmul(rr1, inv), T.simd.vld(nwf[64])),
-                                    T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
+                                    T.simd.vadd(unity, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
                                     precision=sfu_precision,
                                 )
                                 T.simd.vsts(yf[t, 0], yy0)

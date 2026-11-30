@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contiguous-window KDA verify schedules for BF16 speculative requests on Ascend 950."""
 
 import tilelang.ascend.language as T
 
 
-def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=False, precompute_keys=False, page_layout=None):
+def small_batch_program(
+    c, *, reuse_weights=False, batch_gates=False, fast_math=False, precompute_keys=False, page_layout=None
+):
     # Use the hardware FP32 SFU on the measured verify schedules.
     six_token_shape = (c.tokens, c.hidden, c.heads, c.dim) == (6, 4096, 64, 128)
     sfu_precision = "ftz_true" if six_token_shape or fast_math else None
@@ -153,7 +156,12 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                     T.copy(P[b * L : (b + 1) * L, (q * H + h) * D : (q * H + h + 1) * D], window[q, 3 : L + 3, :])
                     if paged:
                         for tap in T.Unroll(3):
-                            offset = Accepted[0, b] * conv_stride + (Accepted[2, b] - 1 + tap) * conv_row + q * H + h
+                            offset = (
+                                Accepted[0, b] * conv_stride
+                                + (T.max(Accepted[2, b], 1) - 1 + tap) * conv_row
+                                + q * H
+                                + h
+                            )
                             T.copy(CS[offset, :], window[q, tap, :])
                     elif direct_history:
                         # The accepted prefix selects three consecutive rows from the rollback cache.
@@ -167,22 +175,35 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                             window[q, t, j] = cache[q, ac[0] - 1 + t, j]
                 if packed_output_gate:
                     with T.SimdVF():
-                        one = T.simd.vdup(T.float32(1), 'float32')
+                        one = T.simd.vdup(T.float32(1), "float32")
                         for q in T.Serial(3):
                             for j in T.Unroll(2):
-                                kernels = T.simd.alloc_local((4,), 'float32')
+                                kernels = T.simd.alloc_local((4,), "float32")
                                 for tap in T.Unroll(4):
-                                    kernels[tap] = T.simd.vcvt(T.simd.vld(cw[q, tap, j*64], dist='UNPK_B16'), 'float32')
+                                    kernels[tap] = T.simd.vcvt(
+                                        T.simd.vld(cw[q, tap, j * 64], dist="UNPK_B16"), "float32"
+                                    )
                                 for t in T.Serial(L):
-                                    cvreg = T.simd.alloc_local((1,), 'float32')
-                                    cvreg[0] = T.simd.vdup(T.float32(0), 'float32')
+                                    cvreg = T.simd.alloc_local((1,), "float32")
+                                    cvreg[0] = T.simd.vdup(T.float32(0), "float32")
                                     for tap in T.Unroll(4):
-                                        x = T.simd.vcvt(T.simd.vld(window[q,t+tap,j*64],dist='UNPK_B16'), 'float32')
-                                        T.simd.vmula(cvreg[0],x,kernels[tap])
-                                    x = T.simd.vcvt(T.simd.vdiv(cvreg[0],T.simd.vadd(one,T.simd.vexp(T.simd.vneg(cvreg[0]),precision=sfu_precision)),precision=sfu_precision),'bfloat16')
-                                    T.simd.vsts(conv[q,t,j*64],x,dist='PK_B32',extent=64)
-                                    if q==1:
-                                        T.simd.vsts(kg[t,j*64],x,dist='PK_B32',extent=64)
+                                        x = T.simd.vcvt(
+                                            T.simd.vld(window[q, t + tap, j * 64], dist="UNPK_B16"), "float32"
+                                        )
+                                        T.simd.vmula(cvreg[0], x, kernels[tap])
+                                    x = T.simd.vcvt(
+                                        T.simd.vdiv(
+                                            cvreg[0],
+                                            T.simd.vadd(
+                                                one, T.simd.vexp(T.simd.vneg(cvreg[0]), precision=sfu_precision)
+                                            ),
+                                            precision=sfu_precision,
+                                        ),
+                                        "bfloat16",
+                                    )
+                                    T.simd.vsts(conv[q, t, j * 64], x, dist="PK_B32", extent=64)
+                                    if q == 1:
+                                        T.simd.vsts(kg[t, j * 64], x, dist="PK_B32", extent=64)
                 else:
                     with T.SimtVF(threads=128):
                         cv = T.alloc_fragment((3, L, D), "float32")
@@ -190,14 +211,17 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                             cv[q, t, j] = 0
                         for tap in taps(4):
                             for q, t, j in T.Parallel(3, L, D):
-                                cv[q, t, j] += T.cast(window[q, t + tap, j], "float32") * T.cast(cw[q, tap, j], "float32")
+                                cv[q, t, j] += T.cast(window[q, t + tap, j], "float32") * T.cast(
+                                    cw[q, tap, j], "float32"
+                                )
                         for q, t, j in T.Parallel(3, L, D):
                             conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
                 for q in T.Serial(3):
                     if paged:
-                        for row in T.Unroll(L + 2):
-                            offset = Accepted[0, b] * conv_stride + row * conv_row + q * H + h
-                            T.copy(window[q, row + 1, :], CS[offset, :])
+                        if Accepted[2, b] > 0:
+                            for row in T.Unroll(L + 2):
+                                offset = Accepted[0, b] * conv_stride + row * conv_row + q * H + h
+                                T.copy(window[q, row + 1, :], CS[offset, :])
                     else:
                         T.copy(window[q, 1 : L + 3, :], CS[b + 1, :, (q * H + h) * D : (q * H + h + 1) * D])
                 if not packed_output_gate:
@@ -301,7 +325,7 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                                 )
                                 T.simd.vsts(decay[t, j * 64], T.simd.vexp(gate, precision=sfu_precision))
                         if packed_output_gate:
-                            bv = T.simd.vcvt(T.simd.vld(beta[t,0],dist="BRC_B16"),"float32")
+                            bv = T.simd.vcvt(T.simd.vld(beta[t, 0], dist="BRC_B16"), "float32")
                         else:
                             bv = T.simd.vld(betaf[t], dist="BRC_B32")
                         bb = T.simd.vdiv(
@@ -413,9 +437,9 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                             ss = T.simd.vdupv(
                                 T.simd.vadd(T.simd.vcadd(T.simd.vmul(rr0, rr0)), T.simd.vcadd(T.simd.vmul(rr1, rr1)))
                             )
-                            onef = T.simd.vdup(T.float32(1), "float32")
+                            unity = T.simd.vdup(T.float32(1), "float32")
                             inv = T.simd.vdiv(
-                                onef,
+                                unity,
                                 T.simd.vsqrt(
                                     T.simd.vadds(T.simd.vmuls(ss, T.float32(1 / D)), T.float32(c.eps)),
                                     precision=sfu_precision,
@@ -432,12 +456,12 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                                 gw1 = T.simd.vld(gatef[t, D + 64])
                                 yy0 = T.simd.vdiv(
                                     T.simd.vmul(T.simd.vmul(rr0, inv), T.simd.vld(nwf[0])),
-                                    T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
+                                    T.simd.vadd(unity, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
                                     precision=sfu_precision,
                                 )
                                 yy1 = T.simd.vdiv(
                                     T.simd.vmul(T.simd.vmul(rr1, inv), T.simd.vld(nwf[64])),
-                                    T.simd.vadd(onef, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
+                                    T.simd.vadd(unity, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
                                     precision=sfu_precision,
                                 )
                                 T.simd.vsts(yf[t, 0], yy0)
@@ -482,12 +506,17 @@ def small_batch_program(c, *, reuse_weights=False, batch_gates=False, fast_math=
                     with T.SimtVF(threads=128):
                         for t, v in T.Parallel(L, D):
                             y[t, v] = yf[t, v]
+                if paged and Accepted[2, b] <= 0:
+                    with T.SimtVF(threads=128):
+                        for t, v in T.Parallel(L, D):
+                            y[t, v] = 0
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
-                    cr = Accepted[1, b] * corr_stride + h * L
-                    kr = Accepted[1, b] * kg_stride + h * L
-                    T.copy(corr, Correction[cr : cr + L, :])
-                    T.copy(kg, KG[kr : kr + L, :])
+                    if Accepted[2, b] > 0:
+                        cr = Accepted[1, b] * corr_stride + h * L
+                        kr = Accepted[1, b] * kg_stride + h * L
+                        T.copy(corr, Correction[cr : cr + L, :])
+                        T.copy(kg, KG[kr : kr + L, :])
                 else:
                     T.copy(corr, Correction[b + 1, h, :, :])
                     T.copy(kg, KG[b + 1, h, :, :])

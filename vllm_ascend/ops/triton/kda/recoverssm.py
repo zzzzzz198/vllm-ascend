@@ -985,8 +985,11 @@ class KDARecoverSSMCommitContext:
 
         decay_caches = tuple(layer.recoverssm_records.decay_cache for layer in layers)
         normalized_key_caches = tuple(layer.recoverssm_records.normalized_key_cache for layer in layers)
+        raw_gate_records = tuple(getattr(layer, "recoverssm_store_raw_gate", False) for layer in layers)
+        if any(raw_gate_records) and not all(raw_gate_records):
+            raise ValueError("WholeKDA requires a uniform raw-gate record layout across KDA layers")
         decay_base_addrs = normalized_key_base_addrs = None
-        if decay_caches[0] is not None:
+        if not any(raw_gate_records) and decay_caches[0] is not None:
             decay_base_addrs = _base_addrs(decay_caches)
             normalized_key_base_addrs = _base_addrs(normalized_key_caches)
 
