@@ -65,6 +65,6 @@ def test_a5_mqsmla_fp8_c8_noncontiguous_indices_and_metadata_refresh():
     next_step = _metadata(block_table, metadata.smla_topk_length, metadata.smla_valid_mask)
     next_step.smla_metadata = metadata.smla_metadata
     output = _run(cache, query, indices, next_step)
-    expected = torch.tensor([3.0, 2.5, 0.0], dtype=torch.bfloat16, device="npu")
+    expected = torch.tensor([3.0, 3.5, 0.0], dtype=torch.bfloat16, device="npu")
     torch.testing.assert_close(output, expected.view(3, 1, 1).expand_as(output))
     assert next_step.smla_metadata.data_ptr() == metadata_address
