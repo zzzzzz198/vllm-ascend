@@ -47,7 +47,7 @@ def _builder(
         "get_current_hardware_profile",
         lambda: SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED if a5 else None),
     )
-    monkeypatch.setattr(sfa, "select_common_block_size", lambda *args: 128)
+    monkeypatch.setattr(sfa, "select_common_block_size", lambda *args: 128, raising=False)
     config_flags = SimpleNamespace(
         enable_sparse_sfa_c8=mqsmla,
         enable_sparse_sfa_turboquant=False,
@@ -709,7 +709,7 @@ def test_mqsmla_nope_metadata_and_indices(monkeypatch):
     monkeypatch.setattr(sfa, "mixed_quant_sparse_flash_mla_ori_fp8", attention_op)
     output = sfa.sparse_mqsmla(query, cache, indices, first, 0.25)
     torch.testing.assert_close(output, query * 2)
-    torch.testing.assert_close(plans[0][:, 0], torch.tensor([2, 3, 0]))
+    torch.testing.assert_close(plans[0][:, 0], torch.tensor([2, 3, 0], dtype=torch.int32))
 
 
 def test_mqsmla_plan_reuse_is_limited_to_one_step(monkeypatch):

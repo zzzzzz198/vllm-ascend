@@ -6,11 +6,14 @@ entries:
       NoPE MXFP8 layers on A5, including native Query-norm recomputation for BF16
       KPool Indexers. Matching Linux aarch64/Python 3.12 operator and DSL artifacts
       are required; both the original ops.quant_mla_prolog wheel and CANN 9.3 weekly
-      cann_ops_transformer public wrapper are supported.
+      cann_ops_transformer public wrapper are supported. For FP8 C8 MQSMLA, the
+      dispatcher bridges vendor 528-byte output to 544-byte BF16-scale slots and
+      supports MTP graph replay.
     model: glm-5.3-flash
     hardware: [A5]
   - category: config
     text: >-
-      CANNBot Prolog is selected for metadata-classified decode batches while
-      prefill and mixed batches retain native preprocessing. One-token
-      prefix-cache-hit prefill classified as decode can still use Prolog.
+      CANNBot Prolog is selected for metadata-classified decode and speculative
+      decode batches with zero prefills, while prefill and mixed batches retain
+      native preprocessing. One-token prefix-cache-hit prefill classified as
+      decode can still use Prolog.

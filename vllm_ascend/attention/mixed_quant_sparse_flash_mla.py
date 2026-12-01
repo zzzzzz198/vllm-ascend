@@ -14,6 +14,7 @@ Three paths share the MixedQuantSparseFlashMla (cann_ops_transformer) operator:
   512-dimensional latent KV, using the operator's logical 448+64 split.
 """
 
+import logging
 from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
@@ -26,6 +27,11 @@ from vllm_ascend.attention.sparse_flash_mla import (
     _ensure_sinks,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import COMPRESS_RATIO
+
+
+@lru_cache(maxsize=1)
+def _log_ori_fp8_active() -> None:
+    logging.getLogger("vllm").info("MQSMLA active: quant_mode=4 attention returned successfully.")
 
 
 @lru_cache
@@ -294,4 +300,6 @@ def mixed_quant_sparse_flash_mla_ori_fp8(q, **kwargs):
         sinks=None,
     )
     attention_op, _ = _get_mixed_quant_sparse_flash_mla_ops()
-    return attention_op(q, **kwargs)
+    result = attention_op(q, **kwargs)
+    _log_ori_fp8_active()
+    return result

@@ -35,10 +35,11 @@ def packaged():
     return _load_packaged()
 
 
-def _inputs(tokens=3, mode=0, device="cpu"):
+def _inputs(tokens=3, mode=0, device="cpu", cache_width=None):
     def empty(shape, dtype):
         return torch.empty(shape, dtype=dtype, device=device)
 
+    width = 512 if mode == 0 else cache_width or 528
     return dict(
         x=empty((tokens, 1024), torch.float8_e4m3fn),
         wqa=empty((640, 1024), torch.float8_e4m3fn),
@@ -51,12 +52,36 @@ def _inputs(tokens=3, mode=0, device="cpu"):
         descale_wkva=empty((512, 16, 2), torch.uint8),
         norm_weight_qa=empty((640,), torch.float32),
         norm_weight_kva=empty((512,), torch.float32),
-        kv_cache=empty((2, 16, 512 if mode == 0 else 528), torch.bfloat16 if mode == 0 else torch.uint8),
+        kv_cache=empty((2, 16, width), torch.bfloat16 if mode == 0 else torch.uint8),
         cache_index=torch.arange(tokens, device=device, dtype=torch.int64),
         norm_eps=1e-6,
         kv_cache_quant_mode=mode,
         return_qr=True,
     )
+
+
+def _c8_vendor_rows(tokens):
+    rows = torch.empty((tokens, 528), dtype=torch.uint8)
+    for token in range(tokens):
+        rows[token, :512] = (torch.arange(512) + token * 17 + 3) % 256
+        scales = torch.tensor([0.5 + token, 1.25 + token, 2.5 + token, 3.75 + token], dtype=torch.float32)
+        rows[token, 512:].view(torch.float32).copy_(scales)
+    return rows
+
+
+def _expected_c8_cache(initial, rows, slots):
+    expected = initial.clone()
+    flat = expected.view(-1, expected.shape[-1])
+    for token, slot in enumerate(slots):
+        if slot < 0:
+            continue
+        flat[slot, :512].copy_(rows[token, :512])
+        if expected.shape[-1] == 528:
+            flat[slot, 512:].copy_(rows[token, 512:])
+        else:
+            scales = rows[token, 512:].view(torch.float32).repeat_interleave(4).to(torch.bfloat16)
+            flat[slot, 512:].view(torch.bfloat16).copy_(scales)
+    return expected
 
 
 def test_schema_declares_only_original_cache_mutation(packaged):
@@ -112,6 +137,66 @@ def test_zero_tokens_never_load_vendor(packaged, monkeypatch, mode):
     assert outputs[0].shape == (0, 2, 512)
     assert outputs[3].shape == (0, 20)
     loader.assert_not_called()
+
+
+def test_zero_tokens_544_preserves_cache_without_vendor(packaged, monkeypatch):
+    inputs = _inputs(0, 3, cache_width=544)
+    inputs["kv_cache"].fill_(23)
+    before = inputs["kv_cache"].clone()
+    loader = Mock(side_effect=AssertionError("T0 must not load vendor"))
+    monkeypatch.setattr(packaged, "_get_dsl_op", loader)
+    outputs = packaged._quant_mla_prolog_impl(**inputs)
+    assert outputs[0].shape == (0, 2, 512)
+    assert torch.equal(inputs["kv_cache"], before)
+    loader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("cache_width", "slots"),
+    [
+        (528, [0, 3, 7, 9]),
+        (544, [0, -1, 3, -1]),
+        (544, [-1, 0, -1, 3]),
+    ],
+)
+def test_c8_cache_layout_writeback_and_negative_slots(packaged, monkeypatch, cache_width, slots):
+    tokens = len(slots)
+    inputs = _inputs(tokens, 3, cache_width=cache_width)
+    cache = inputs["kv_cache"]
+    initial = ((torch.arange(cache.numel()) + 11) % 256).to(torch.uint8).reshape(cache.shape)
+    cache.copy_(initial)
+    inputs["cache_index"] = torch.tensor(slots, dtype=torch.int64)
+    cache_pointer = cache.data_ptr()
+    rows = _c8_vendor_rows(tokens)
+
+    def vendor(**kwargs):
+        vendor_cache = kwargs["kv_cache"].view(torch.uint8)
+        expected_shape = (2, 16, 1, 528) if cache_width == 528 else (1, 16, 1, 528)
+        assert tuple(vendor_cache.shape) == expected_shape
+        if cache_width == 528:
+            assert vendor_cache.data_ptr() == cache_pointer
+            assert kwargs["cache_index"] is inputs["cache_index"]
+        else:
+            assert vendor_cache.data_ptr() != cache_pointer
+            assert torch.equal(kwargs["cache_index"], torch.arange(tokens, dtype=torch.int64))
+        target_rows = vendor_cache.view(-1, 528)
+        for token in range(tokens):
+            target_rows[kwargs["cache_index"][token]].copy_(rows[token])
+        q, q_scale, qr, qr_scale = packaged._quant_mla_prolog_fake(**inputs)
+        return q, q_scale, qr, qr_scale.view(torch.float8_e8m0fnu)
+
+    kernel = Mock(side_effect=vendor)
+    monkeypatch.setattr(packaged, "_get_dsl_op", lambda: kernel)
+    forbidden_item = Mock(side_effect=AssertionError("cache writeback must not synchronize slots"))
+    monkeypatch.setattr(torch.Tensor, "item", forbidden_item)
+    outputs = packaged._quant_mla_prolog_impl(**inputs)
+
+    expected = _expected_c8_cache(initial, rows, slots)
+    assert torch.equal(cache, expected)
+    assert cache.data_ptr() == cache_pointer
+    assert outputs[3].dtype == torch.uint8
+    kernel.assert_called_once()
+    forbidden_item.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", [0, 3])

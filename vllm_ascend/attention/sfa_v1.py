@@ -323,6 +323,9 @@ def sparse_mqsmla(query, cache, indices, metadata, scale):
     if metadata.smla_metadata is None:
         raise RuntimeError("MQSMLA requires persistent metadata owned by SparseMLAMetadataState.")
     topk_length = metadata.smla_topk_length[: query.shape[0]]
+    cu_seqlens_q = metadata.query_start_loc
+    if query.shape[0] != metadata.smla_topk_length.shape[0]:
+        cu_seqlens_q = cu_seqlens_q.clamp(max=query.shape[0])
     plan_signature = (query.shape[0], query.shape[1], indices.shape[-1], metadata.block_size)
     if getattr(metadata, "mqsmla_plan_signature", None) != plan_signature:
         # GLM's model-defined lengths are shared by every layer in this step.
@@ -331,9 +334,6 @@ def sparse_mqsmla(query, cache, indices, metadata, scale):
         metadata.smla_topk_length.zero_()
         valid = metadata.smla_valid_mask[: query.shape[0]]
         topk_length.copy_((indices >= 0).sum(dim=-1, dtype=torch.int32).masked_fill(~valid, 0))
-        cu_seqlens_q = metadata.query_start_loc
-        if query.shape[0] != metadata.smla_topk_length.shape[0]:
-            cu_seqlens_q = cu_seqlens_q.clamp(max=query.shape[0])
         build_mqsmla_metadata(
             metadata,
             metadata.smla_metadata,
@@ -353,6 +353,7 @@ def sparse_mqsmla(query, cache, indices, metadata, scale):
         ori_topk_length=topk_length,
         metadata=metadata.smla_metadata,
         softmax_scale=scale,
+        sinks=None,
     )
     return result[0]
 
@@ -1271,12 +1272,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
 
     def _runtime_preprocess_type(self, attn_metadata: M, num_input_tokens: int) -> PreprocessType:
-        """Diagnostic policy: packaged Prolog only for metadata-classified decode."""
+        """Use packaged Prolog for decode and speculative decode without prefills."""
         fused_type = self.preprocess_type
         if fused_type == PreprocessType.PROLOG_V3 and self._uses_cannbot_prolog():
             # Decide before any cache-writing kernel. Mixed batches stay native
             # as a whole; never retry native after a partially executed Prolog.
-            if attn_metadata.attn_state != AscendAttentionState.DecodeOnly or attn_metadata.num_prefills > 0:
+            decode_states = (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            if attn_metadata.attn_state not in decode_states or attn_metadata.num_prefills > 0:
                 return PreprocessType.NATIVE
         if fused_type == PreprocessType.MLAPO and num_input_tokens > MLAPO_MAX_SUPPORTED_TOKENS:
             return PreprocessType.NATIVE
@@ -1292,8 +1294,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             reasons.append("does not support RL weight reloads")
         if config.kv_transfer_config is not None:
             reasons.append("does not support PD/KV transfer")
-        if config.speculative_config is not None:
-            reasons.append("does not support speculative decoding yet")
         parallel = config.parallel_config
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1 or self.enable_sp:
             reasons.append("does not support context/sequence parallelism")
@@ -1329,7 +1329,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             rmsnorm_epsilon_ckv=self.kv_a_layernorm.variance_epsilon,
         )
         logger.warning_once(
-            "Cannbot MLA Prolog diagnostic policy: metadata-classified decode only; "
+            "Cannbot MLA Prolog policy: metadata-classified decode and speculative decode without prefills; "
             "non-decode/prefill batches use native preprocessing. "
             "Direct functionalization of Prolog is unsupported because KV cache updates must remain in place. "
             "NPU correctness and performance require validation for this wheel/model combination."
@@ -2791,12 +2791,15 @@ def custom_kv_rmsnorm_rope(
     prefix_shape = k_nope.shape[:-1]
     # npu_rms_norm returns a contiguous tensor, so the explicit
     # .contiguous() copy before the view is redundant.
+    quant_tile_size = SFA_QSFA_TILE_SIZE if tile_size == MQSMLA_FP8_GROUP_SIZE else tile_size
     k_nope, knope_scale = torch_npu.npu_dynamic_block_quant(
         k_nope.view(-1, 1, kv_lora_rank),
         dst_type=dst_type,
         row_block_size=1,
-        col_block_size=tile_size,
+        col_block_size=quant_tile_size,
     )
+    if quant_tile_size != tile_size:
+        knope_scale = knope_scale.repeat_interleave(quant_tile_size // tile_size, dim=-1)
     knope_scale = knope_scale.to(scale_dtype).view(*prefix_shape, -1).contiguous()
     if dst_type == torch.int8:
         # Return byte views so the caller can concatenate all three components.
