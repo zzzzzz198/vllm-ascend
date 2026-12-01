@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.attention.sfa_v1 import MQSMLA_METADATA_SIZE, sparse_mqsmla
+from vllm_ascend.attention.sfa_v1 import get_mqsmla_metadata_size, sparse_mqsmla
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
@@ -20,7 +20,7 @@ def _metadata(block_table, length_buffer, valid_mask):
         seq_lens=torch.tensor([256], dtype=torch.int32, device="npu"),
         max_query_len=3,
         max_seq_len=256,
-        smla_metadata=torch.empty(MQSMLA_METADATA_SIZE, dtype=torch.int32, device="npu"),
+        smla_metadata=torch.empty(get_mqsmla_metadata_size("npu"), dtype=torch.int32, device="npu"),
         smla_topk_length=length_buffer,
         smla_valid_mask=valid_mask,
     )
