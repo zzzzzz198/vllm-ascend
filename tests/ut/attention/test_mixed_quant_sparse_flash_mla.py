@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -60,3 +61,13 @@ def test_ori_fp8_attention_preserves_sparse_indices_and_drops_cmp():
     assert kwargs["return_softmax_lse"] is False
     assert kwargs["sinks"] is None
     assert not any(name in kwargs for name in ("cmp_kv", "cmp_sparse_indices", "cmp_topk_length"))
+
+
+def test_mqsmla_metadata_size_matches_device_cores():
+    properties = SimpleNamespace(cube_core_num=32, vector_core_num=64)
+    with patch.object(torch.npu, "get_device_properties", return_value=properties):
+        assert mqsmla.get_mqsmla_metadata_size("npu") == 1024
+    properties.vector_core_num = 96
+    with patch.object(torch.npu, "get_device_properties", return_value=properties):
+        assert mqsmla.get_mqsmla_metadata_size("npu") == 2048
+    assert mqsmla.get_mqsmla_metadata_size("cpu") == 1024

@@ -241,6 +241,14 @@ def mixed_quant_sparse_flash_mla_fp8(q, **kw):
     return out, lse
 
 
+def get_mqsmla_metadata_size(device) -> int:
+    if torch.device(device).type != "npu":
+        return 1024
+    properties = torch.npu.get_device_properties(device)
+    total = 9 * properties.cube_core_num + 8 * properties.vector_core_num
+    return (total + 1023) // 1024 * 1024
+
+
 def mixed_quant_sparse_flash_mla_metadata_ori_fp8(**kwargs):
     kwargs.update(
         quant_mode=1,
