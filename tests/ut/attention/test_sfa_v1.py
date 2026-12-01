@@ -628,7 +628,7 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
             patch(
                 "torch_npu.npu_dynamic_mx_quant",
                 create=True,
-                return_value=(torch.empty(2, 8, dtype=torch.float8_e4m3fn), torch.ones(2, 1, dtype=torch.uint8)),
+                return_value=(torch.empty(2, 8, dtype=torch.float8_e4m3fn), torch.ones(2, 0, dtype=torch.uint8)),
             ),
             patch(
                 "vllm_ascend.attention.sfa_v1.torch_npu.npu_dynamic_quant",

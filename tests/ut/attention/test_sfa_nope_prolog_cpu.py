@@ -59,6 +59,12 @@ def state(monkeypatch):
     page_view = _load("vllm_ascend/attention/sfa_v1.py", "_view_cache_as_operator_pages", {"torch": torch})
     scope["_view_cache_as_operator_pages"] = page_view
     _load("vllm_ascend/attention/sfa_v1.py", "_int64_kv_slots", scope)
+
+    def forward_native(*, torch_npu_prolog, backend, prepared, **kwargs):
+        assert backend == "torch_npu" and prepared is None
+        return torch_npu_prolog(**kwargs)
+
+    scope["mla_prolog"] = forward_native
     impl = SimpleNamespace(
         qk_rope_head_dim=0,
         use_rope=True,
@@ -91,6 +97,8 @@ def state(monkeypatch):
     )
     for name in (
         "_resolve_preprocess_type",
+        "_uses_cannbot_prolog",
+        "_uses_native_indexer_query",
         "_get_fused_type_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",
         "_sfa_preprocess_prolog_v3",
