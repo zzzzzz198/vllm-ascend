@@ -1903,9 +1903,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             rmsnorm_epsilon_cq=self.q_a_layernorm.variance_epsilon,
             rmsnorm_epsilon_ckv=self.kv_a_layernorm.variance_epsilon,
             query_norm_flag=(
-                self.has_indexer
-                and not native_indexer_query
-                and not getattr(self, "_nope_native_indexer_query", False)
+                self.has_indexer and not native_indexer_query and not getattr(self, "_nope_native_indexer_query", False)
             ),
             qc_qr_scale=1.0,
             kc_scale=1.0,

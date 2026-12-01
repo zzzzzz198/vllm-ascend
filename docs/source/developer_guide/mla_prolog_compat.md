@@ -39,22 +39,23 @@ validate native-prefill to Prolog-decode transitions, BF16/C8 cache consistency,
 mixed batches and padded graph decode on the target system before relying on
 the TTFT result.
 
-## Artifact installation: pending
+## Operator artifacts
 
-Target: **Linux aarch64 / Python 3.12 (cp312), A5**. Matching operator and
-CANNBotDSL wheels are internal artifacts and cannot currently be exported.
-Installation is deferred: this change does not invent a URL, rename an x86 wheel,
-install a substitute, or change existing DeepSeek Docker dependencies. The old
-DeepSeek wheel does not establish that the GLM entry is present. Before deployment,
-obtain both matching aarch64 wheels and record actual filenames, SHA256 values,
-CANN/torch_npu compatibility and AOT specializations.
+Target: **Linux aarch64 / Python 3.12 (cp312), A5**. The dispatcher resolves
+one of two public provider layouts lazily at the first real invocation:
 
-The earlier reviewed **x86** quantized distribution was
-`cannbot-arena-net==0.3.0` with `cannbot-dsl>=0.7.0,<0.8`; its metadata recorded
-DSL 0.7.1 / CANN 9.2.0-beta.2. These are interface research provenance, **not an
-ARM64 version lock or artifact hash**. Confirm that the supplied ARM64 wheel
-exposes the same public `ops.quant_mla_prolog.quant_mla_prolog` signature and
-capture-aware behavior. A matching package version alone is insufficient.
+- `ops.quant_mla_prolog.quant_mla_prolog` from the original CANNBot operator wheel.
+- `cann_ops_transformer.ops.attention.quant_mla_prolog.quant_mla_prolog` from a
+  matching CANN 9.3 weekly ops-transformer package. The integration converts its
+  integer mode arguments to the public wrapper's enum classes before dispatch.
+
+The selected CANN Python packages must be installed and visible on the normal
+Python module search path. No machine-specific installation path is built into
+vLLM Ascend. Both routes call the public capture-aware wrapper; neither invokes a
+private/native entry point. Record the actual package version, SHA256,
+CANN/torch_npu compatibility and AOT specialization coverage before deployment.
+An installed DeepSeek wheel or a matching package version alone does not prove
+that the required public entry and capture behavior are present.
 
 ## Automatic selection
 

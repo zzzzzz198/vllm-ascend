@@ -101,7 +101,13 @@ def test_shared_forward_nope_shapes_and_indexer_scales(tokens, cache_quant, with
         SFA_PATH,
         "AscendSFAImpl",
         ["_sfa_preprocess_prolog_v3", "_uses_cannbot_prolog"],
-        dict(_quant_globals(), mla_prolog=adapter, torch_npu=npu),
+        dict(
+            _quant_globals(),
+            mla_prolog=adapter,
+            torch_npu=npu,
+            _view_cache_as_operator_pages=lambda cache, block_size: cache,
+            _int64_kv_slots=lambda slots, metadata: slots.to(torch.int64),
+        ),
     )
     impl = cls()
     impl._quant_type = Mxfp8Method
@@ -114,7 +120,7 @@ def test_shared_forward_nope_shapes_and_indexer_scales(tokens, cache_quant, with
     impl.runtime_has_indexer = indexer_mode != "no_runtime"
     impl.skip_topk = indexer_mode == "skip_topk"
     actual_tokens = 0 if indexer_mode == "zero_local" else max(tokens - 1, 1)
-    metadata = SimpleNamespace(num_actual_tokens=actual_tokens)
+    metadata = SimpleNamespace(num_actual_tokens=actual_tokens, block_size=16)
     impl.local_num_heads = NUM_HEADS
     impl.qk_rope_head_dim = 0
     impl.kv_lora_rank = KV_LORA_RANK
@@ -191,7 +197,7 @@ def test_shared_forward_nope_shapes_and_indexer_scales(tokens, cache_quant, with
         assert call["token_x"].shape == (0, HIDDEN_SIZE)
         assert call["token_x"].dtype == torch.float8_e4m3fn
     assert call["kv_cache"] is cache
-    assert call["rope_sin"] is None and call["rope_cos"] is None
+    assert all(call[name] is None or call[name].numel() == 0 for name in ("rope_sin", "rope_cos"))
     assert call["kr_cache"] is None or call["kr_cache"].numel() == 0
     assert call["dequant_scale_x"].shape == (tokens, HIDDEN_SIZE // 32)
     assert call["kv_cache_quant_mode"] == (3 if cache_quant else 0)
@@ -210,7 +216,7 @@ def _projection(method=None):
 def routing():
     pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
     family = SimpleNamespace(FP8_OPTIMIZED=object())
-    profile = SimpleNamespace(device_adaptor_family=family.FP8_OPTIMIZED)
+    profile = SimpleNamespace(device_adaptor_family=family.FP8_OPTIMIZED, supports=Mock(return_value=False))
     ascend = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     device_operator = _extract_class(DEVICE_PATH, "A5DeviceAdaptor", ["get_mla_prolog_backend"], {})
     kpool_cls = _extract_class(
@@ -224,6 +230,7 @@ def routing():
         "_resolve_preprocess_type",
         "_fused_preprocess_type",
         "_get_fused_type_unsupported_reasons",
+        "_get_nope_prolog_unsupported_reasons",
         "_uses_native_indexer_query",
         "_try_enable_type",
     ]
@@ -237,6 +244,8 @@ def routing():
             Glm5NextKPoolIndexerBackend=kpool_cls,
             DeviceAdaptorFamily=family,
             DeviceOperator=device_operator,
+            HardwareCapability=SimpleNamespace(SFA_NOPE_PROLOG_V3=object()),
+            SFA_NOPE_PROLOG_SUPPORTED_DIMS=((256, 512, 1536), (256, 512, 2048)),
             get_current_hardware_profile=lambda: profile,
             get_ascend_config=lambda: ascend,
             logger=Mock(),
@@ -245,6 +254,9 @@ def routing():
     impl = cls()
     impl._mla_prolog_backend = "cannbot"
     impl.qk_rope_head_dim = 0
+    impl.qk_nope_head_dim = 256
+    impl.kv_lora_rank = KV_LORA_RANK
+    impl.q_lora_rank = Q_LORA_RANK
     impl.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=True),
         kv_transfer_config=None,
@@ -863,7 +875,7 @@ def test_indexer_forward_preserves_query_shards_and_full_cache_inputs(
     cls = _extract_class(
         INDEXER_PATH,
         "Glm5NextKPoolIndexerBackend",
-        ["_get_query_input", "supports_bf16_query_input", "forward"],
+        ["_get_query_input", "supports_bf16_query_input", "prepare_pcp_hidden", "forward"],
         dict(
             _quant_globals(),
             AscendIndexerKPoolMetadata=metadata_type,

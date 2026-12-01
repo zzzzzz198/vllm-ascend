@@ -20,16 +20,41 @@ CACHE_GROUP_SIZE = 128
 PACKED_CACHE_BYTES = KV_LORA_RANK + KV_LORA_RANK // CACHE_GROUP_SIZE * 4
 
 
+LEGACY_DSL_OP_MODULE = "ops.quant_mla_prolog"
+WEEKLY_DSL_OP_MODULE = "cann_ops_transformer.ops.attention.quant_mla_prolog.quant_mla_prolog"
+WEEKLY_MODE_ENUMS = (
+    ("w_qr_quant_mode", "WQrQuantMode"),
+    ("qkv_quant_mode", "QkvQuantMode"),
+    ("cache_mode", "CacheMode"),
+    ("rope_mode", "RopeMode"),
+)
+
+
+def _adapt_weekly_op(operation):
+    def weekly_quant_mla_prolog(**kwargs):
+        for argument, enum_name in WEEKLY_MODE_ENUMS:
+            kwargs[argument] = getattr(operation, enum_name)(kwargs[argument])
+        return operation(**kwargs)
+
+    return weekly_quant_mla_prolog
+
+
 @cache
 def _get_dsl_op():
     try:
-        module = import_module("ops.quant_mla_prolog")
-    except ImportError as exc:
-        raise ImportError(
-            "A5 NoPE MLA Prolog requires matching CANNBotDSL and quant_mla_prolog "
-            "operator wheels for Linux aarch64 / Python 3.12. Artifact installation "
-            "is pending; DeepSeek's older operator wheel is not a substitute."
-        ) from exc
+        module = import_module(LEGACY_DSL_OP_MODULE)
+    except ImportError:
+        try:
+            module = import_module(WEEKLY_DSL_OP_MODULE)
+        except ImportError as weekly_error:
+            raise ImportError(
+                "A5 NoPE MLA Prolog requires either ops.quant_mla_prolog or the CANN "
+                "cann_ops_transformer quant_mla_prolog package for Linux aarch64 / Python 3.12."
+            ) from weekly_error
+        operation = getattr(module, "quant_mla_prolog", None)
+        if not callable(operation):
+            raise ImportError(f"The installed CANN package must expose {WEEKLY_DSL_OP_MODULE}.quant_mla_prolog")
+        return _adapt_weekly_op(operation)
     operation = getattr(module, "quant_mla_prolog", None)
     if not callable(operation):
         raise ImportError("The installed operator wheel must expose ops.quant_mla_prolog.quant_mla_prolog")

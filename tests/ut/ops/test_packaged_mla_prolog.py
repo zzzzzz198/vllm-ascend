@@ -7,8 +7,10 @@ Run with --confcutdir=tests/ut/ops to avoid unrelated NPU fixtures.
 
 import importlib.util
 import sys
+from enum import Enum
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -207,3 +209,73 @@ def test_public_entry_owns_capture_selection(packaged, monkeypatch, capturing):
     assert routes == ["graph" if capturing else "checked"]
     assert result[3].dtype == torch.uint8
     loader.assert_called_once()
+
+
+@pytest.fixture
+def dsl_cache(packaged):
+    packaged._get_dsl_op.cache_clear()
+    yield
+    packaged._get_dsl_op.cache_clear()
+
+
+def test_legacy_public_wheel_has_precedence(packaged, dsl_cache, monkeypatch):
+    kernel = Mock()
+    loader = Mock(return_value=SimpleNamespace(quant_mla_prolog=kernel))
+    monkeypatch.setattr(packaged, "import_module", loader)
+    assert packaged._get_dsl_op() is kernel
+    loader.assert_called_once_with(packaged.LEGACY_DSL_OP_MODULE)
+
+
+@pytest.mark.parametrize("qkv_quant_mode", [0, 1])
+def test_weekly_public_wrapper_converts_all_mode_enums(packaged, dsl_cache, monkeypatch, qkv_quant_mode):
+    class WQrQuantMode(Enum):
+        MXFP8 = 1
+
+    class QkvQuantMode(Enum):
+        BF16_CACHE = 0
+        FP8_CACHE = 1
+
+    class CacheMode(Enum):
+        PA_BSND = 0
+
+    class RopeMode(Enum):
+        NO_ROPE = 0
+
+    outputs = tuple(object() for _ in range(4))
+    operation = Mock(return_value=outputs)
+    operation.WQrQuantMode = WQrQuantMode
+    operation.QkvQuantMode = QkvQuantMode
+    operation.CacheMode = CacheMode
+    operation.RopeMode = RopeMode
+    module = SimpleNamespace(quant_mla_prolog=operation)
+    loader = Mock(side_effect=[ModuleNotFoundError("legacy wheel absent"), module])
+    monkeypatch.setattr(packaged, "import_module", loader)
+    adapted = packaged._get_dsl_op()
+    payload = object()
+    result = adapted(
+        w_qr_quant_mode=1,
+        qkv_quant_mode=qkv_quant_mode,
+        cache_mode=0,
+        rope_mode=0,
+        payload=payload,
+    )
+    assert result is outputs
+    operation.assert_called_once_with(
+        w_qr_quant_mode=WQrQuantMode.MXFP8,
+        qkv_quant_mode=QkvQuantMode(qkv_quant_mode),
+        cache_mode=CacheMode.PA_BSND,
+        rope_mode=RopeMode.NO_ROPE,
+        payload=payload,
+    )
+    assert loader.call_args_list == [
+        call(packaged.LEGACY_DSL_OP_MODULE),
+        call(packaged.WEEKLY_DSL_OP_MODULE),
+    ]
+
+
+def test_missing_both_public_packages_is_actionable(packaged, dsl_cache, monkeypatch):
+    loader = Mock(side_effect=ModuleNotFoundError("missing"))
+    monkeypatch.setattr(packaged, "import_module", loader)
+    with pytest.raises(ImportError, match="cann_ops_transformer"):
+        packaged._get_dsl_op()
+    assert loader.call_count == 2
