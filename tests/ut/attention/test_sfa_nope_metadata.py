@@ -680,7 +680,7 @@ def test_mqsmla_nope_metadata_and_indices(monkeypatch):
     first = builder.build(0, _common(128))
     second = builder.build(0, _common(128))
     draft = builder.build_for_drafting(_common(128), 1)
-    assert first.smla_metadata.shape == (sfa.MQSMLA_METADATA_SIZE,)
+    assert first.smla_metadata.shape == (sfa.get_mqsmla_metadata_size("cpu"),)
     assert first.smla_metadata.data_ptr() == second.smla_metadata.data_ptr()
     assert first.smla_metadata.data_ptr() != draft.smla_metadata.data_ptr()
     assert first.smla_sinks is None
@@ -689,7 +689,7 @@ def test_mqsmla_nope_metadata_and_indices(monkeypatch):
 
     def metadata_op(**kwargs):
         plans.append(kwargs["ori_topk_length"].clone())
-        return torch.zeros(sfa.MQSMLA_METADATA_SIZE, dtype=torch.int32)
+        return torch.zeros(sfa.get_mqsmla_metadata_size("cpu"), dtype=torch.int32)
 
     values = torch.tensor([[[3, 1, -1, 9]], [[2, 0, 1, 9]], [[-1, -1, -1, 9]]], dtype=torch.int32)
     indices = values[..., :3]
@@ -720,7 +720,7 @@ def test_mqsmla_plan_reuse_is_limited_to_one_step(monkeypatch):
         seq_lens=torch.tensor([3], dtype=torch.int32),
         max_query_len=3,
         max_seq_len=3,
-        smla_metadata=torch.empty(sfa.MQSMLA_METADATA_SIZE, dtype=torch.int32),
+        smla_metadata=torch.empty(sfa.get_mqsmla_metadata_size("cpu"), dtype=torch.int32),
         smla_topk_length=torch.zeros(3, 1, dtype=torch.int32),
         smla_valid_mask=torch.ones(3, 1, dtype=torch.bool),
         mqsmla_plan_signature=None,
@@ -731,7 +731,7 @@ def test_mqsmla_plan_reuse_is_limited_to_one_step(monkeypatch):
 
     def metadata_op(**kwargs):
         calls.append(kwargs["ori_topk_length"].clone())
-        return torch.zeros(sfa.MQSMLA_METADATA_SIZE, dtype=torch.int32)
+        return torch.zeros(sfa.get_mqsmla_metadata_size("cpu"), dtype=torch.int32)
 
     monkeypatch.setattr(sfa, "mixed_quant_sparse_flash_mla_metadata_ori_fp8", metadata_op)
     monkeypatch.setattr(sfa, "mixed_quant_sparse_flash_mla_ori_fp8", lambda q, **kwargs: (q,))

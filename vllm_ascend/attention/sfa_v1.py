@@ -34,6 +34,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
 from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
+    get_mqsmla_metadata_size,
     mixed_quant_sparse_flash_mla_metadata_ori_fp8,
     mixed_quant_sparse_flash_mla_ori_fp8,
 )
@@ -104,7 +105,6 @@ from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 # NoPE sparse MLA operator helpers.
 SMLA_METADATA_SIZE = 2048
 SMLA_LEGACY_METADATA_SIZE = 1024
-MQSMLA_METADATA_SIZE = 2048
 MQSMLA_FP8_GROUP_SIZE = 32
 # GLM5Next's SFA path carries no learnable attention sink, but SparseFlashMla
 # still requires a per-head float32 sinks tensor. This is the placeholder value
@@ -398,7 +398,7 @@ class SparseMLAMetadataState:
                 hif8 = getattr(kv_cache_spec, "cache_sparse_sfa_hif8", False)
                 metadata_size = SMLA_QUANT_METADATA_SIZE if hif8 else SMLA_METADATA_SIZE
             else:
-                metadata_size = MQSMLA_METADATA_SIZE
+                metadata_size = get_mqsmla_metadata_size(device)
             self.metadata_buffer = torch.empty(metadata_size, dtype=torch.int32, device=device)
             self.length_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
