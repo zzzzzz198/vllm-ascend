@@ -4,25 +4,28 @@ GLM5.3-Flash NoPE MLA Prolog follows the A5 DeepSeek V4.1 packaging pattern:
 device-adaptor selection, a Torch schema, fake outputs, PrivateUse1 dispatch and
 a cached lazy external import. The scope differs: GLM fuses preprocessing and
 writes KV cache; DeepSeek's packaged indexer/attention consumes prepared caches.
-This is framework integration, **not a quantified speedup claim**. Validation
-reports and evidence limitations are recorded below.
+This is retained framework integration code, **not an active serving route or a
+quantified speedup claim**. Automatic CANNBot Prolog and MQSMLA selection is
+currently disabled for combined GLM-5.3-Flash serving because it regresses
+end-to-end decode throughput with WholeKDA and MegaMHC. Native MLA preprocessing
+is used for all batches. The sections below document the retained implementation
+and its focused validation rather than the current automatic serving policy.
 
-## Diagnostic branch: native prefill, CANNBot decode
+## Native prefill, CANNBot decode and speculative decode
 
-`glm-cannbot-decode-only` is based on `5af1f31`. No new environment variable or
-serve argument is needed: retain the existing launch command, including
-`FULL_DECODE_ONLY`. For selected CANNBot NoPE layers, only metadata classified
-as `DecodeOnly` with `num_prefills == 0` uses Prolog. Prefill, cache-hit prefill,
-chunked/mixed and other non-decode states use the existing native chain for the
-whole batch. Other backends and the legacy MLAPO token limit are unchanged.
+No new environment variable or serve argument is needed. For selected CANNBot
+NoPE layers, metadata classified as `DecodeOnly` or `SpecDecoding` with
+`num_prefills == 0` uses Prolog. Prefill, cache-hit prefill, chunked/mixed and
+other non-decode states use the existing native chain for the whole batch.
+Other backends and the legacy MLAPO token limit are unchanged.
 
 This is a pre-execution route choice, not an exception fallback. Original
 projection/norm parameters and prepared CANNBot weights remain loaded, and both
 routes use the same KV cache. Native prefill avoids the CANNBot entry entirely.
-Decode with a BF16 Indexer recomputes its query using the original A projection
-and RMSNorm; no Prolog-output MXFP8-to-BF16 converter remains. Weight memory is
-not restored to the all-native baseline. The public Prolog package is still
-required for decode.
+Decode or speculative decode with a BF16 Indexer recomputes its query using the
+original A projection and RMSNorm; no Prolog-output MXFP8-to-BF16 converter
+remains. Weight memory is not restored to the all-native baseline. The public
+Prolog package is still required for decode.
 
 **Classification caveat:** MRV2 may classify prefix-cache-hit prefill with only
 one uncached token per request as `DecodeOnly`; if `num_prefills` is also zero,
@@ -31,13 +34,13 @@ metadata, not a new scheduler-level prefill flag. It does not change the runner
 or add device-to-host reads.
 
 Compare against `da15e74` to isolate BF16 Indexer recomputation from the prior
-input-conversion implementation; both use the decode-only policy. Keep workload,
-warmup, prefix-cache hit rate and graph settings identical. Check startup for
-`Cannbot MLA Prolog diagnostic policy`.
-The policy and CPU contracts do not establish NPU correctness or performance:
-validate native-prefill to Prolog-decode transitions, BF16/C8 cache consistency,
-mixed batches and padded graph decode on the target system before relying on
-the TTFT result.
+input-conversion implementation; both use the decode/speculative policy. Keep
+workload, warmup, prefix-cache hit rate and graph settings identical. Check
+startup for `Cannbot MLA Prolog policy`.
+The policy and CPU contracts alone do not establish NPU correctness or
+performance: validate native-prefill to Prolog-decode transitions, speculative
+multi-token steps, BF16/C8 cache consistency, mixed batches and padded graph
+replay on the target system before relying on the result.
 
 ## Operator artifacts
 
@@ -70,21 +73,23 @@ fake tracing do not load the vendor compiler.
 | Property | Boundary |
 | --- | --- |
 | Hardware/artifact | A5 FP8-optimized profile; Linux aarch64, CPython 3.12 |
-| Execution integration | Native prefill and Prolog decode; detailed hardware evidence not attached |
+| Execution integration | Native prefill; Prolog decode and speculative decode with zero prefills |
 | Activations | BF16 before existing dynamic MXFP8 input quantization |
 | Prolog projections | MXFP8, group size 32, scale algorithm 0; no bias or TP input padding |
 | KPool Indexer query projection | MXFP8 as above, or the unquantized Ascend linear method with BF16 weights; no bias or TP input padding |
 | Dimensions | NoPE (Dn,Dr)=(256,0), KV rank 512; hidden size 1024..8192 aligned to 256; Q rank 640/1024/1536/2048; local heads 1..128 |
 | Normalization | Equal Q/KV epsilon; independent FP32 gamma snapshots |
-| Main cache | Contiguous PA_BSND BF16, or FP8 E4M3 C8 with 128-element groups and 528-byte slots |
+| Main cache | Contiguous PA_BSND BF16; FP8 E4M3 C8 with 128-element groups/528-byte slots, or MQSMLA 32-element groups/544-byte slots through the dispatcher bridge |
 | Page size | 16..1024, aligned to 16, subject to attention backend constraints |
 | Query / query norm | BF16 query; MXFP8 Indexer uses E4M3/E8M0 norm tuple; BF16 Indexer uses a natively recomputed BF16 norm |
 
-RL weight reloads, PD/KV transfer, speculative decoding, context/sequence
-parallelism, sparse KV offload, INT8 C8 and TurboQuant remain outside this
-integration's validated interface scope. They are not universally forbidden by
-DSL; they require separate state/cache/routing validation. No full-Q quantization
-or HiF8 path is introduced. Shape admission does not prove AOT kernel coverage.
+RL weight reloads, PD/KV transfer, context/sequence parallelism, sparse KV
+offload, INT8 C8 and TurboQuant remain outside this integration's validated
+interface scope. They are not universally forbidden by DSL; they require
+separate state/cache/routing validation. No full-Q quantization or HiF8 path is
+introduced. Shape admission does not prove AOT kernel coverage. Speculative
+multi-token and graph tests do not replace full-model MTP accuracy or
+acceptance-rate validation.
 
 ## Dispatcher and cache contract
 
@@ -102,6 +107,20 @@ boundary. Backend rank/dtype views preserve storage and offsets; noncontiguous
 or non-ND cache is rejected, never copied. Functionalization that would clone
 and copy back persistent cache is explicitly rejected. Failures after launch
 propagate; there is no native retry on potentially modified cache.
+
+The vendor C8 Prolog writes 528-byte slots: 512 FP8 payload bytes and four FP32
+group-128 scales. For MQSMLA, the dispatcher allocates an aligned temporary
+528-byte page, then writes the original 544-byte cache with the same payload and
+16 BF16 group-32 scales, repeating each FP32 scale four times. The static token
+loop uses device `index_select`/`index_copy_` operations, so capture does not
+synchronize scalar slots. Negative padding slots preserve the current cache,
+including mixtures with valid slot zero. The 528-byte non-MQSMLA path still uses
+the original cache and slots directly.
+
+Native MQSMLA prefill does not call the unsupported group-32 DynamicBlockQuant
+entry. It quantizes with group size 128 and applies the same scale expansion to
+produce 544-byte slots, while decode and speculative decode use the Prolog
+bridge.
 
 The [central adapter](https://github.com/vllm-project/vllm-ascend/blob/93e3048c969a9f216a4899adcffce2eb58b2db6f/vllm_ascend/ops/mla_prolog.py) retains preparation
 and the canonical five outputs:
@@ -180,12 +199,21 @@ vendor execution, aarch64/cp312 validation or NPU numerical evidence. Run normal
 repository UT/CI in the supported environment before merge as well.
 
 Local validation on Windows x86_64 / Python 3.14.7 / Torch 2.14.0+cpu:
-78 operator/dispatcher tests and 286 SFA/KPool/opaque-boundary tests passed,
+94 operator/dispatcher tests and 291 SFA/KPool/opaque-boundary tests passed,
 including native-prefill/mixed routing, BF16 query recomputation, unchanged
-MXFP8 tuples, source-weight preservation and skipped/empty/padded queries. This
+MXFP8 tuples, source-weight preservation, 528/544-byte cache layouts, negative
+slots and skipped/empty/padded queries. This
 host test environment deliberately does not stand in for the deployment target
 (aarch64/Python 3.12) or its pinned Torch/CANN stack. Ruff and whitespace checks
-were run on changed files; full repository pre-commit/NPU CI was not run.
+were run on changed files. Full repository pre-commit checks passed except for
+the environment-limited gitleaks binary and unavailable shellcheck; NPU CI was
+not run.
+
+On the A5 target with Linux aarch64/Python 3.12 and CANN 9.3 weekly artifacts,
+five focused NPU tests passed for BF16 and 528/544-byte caches, MTP multi-token
+eager execution, graph replay with changing and negative slots, and KPool
+Indexer selection. These tests do not establish full-model MTP acceptance-rate
+parity.
 
 After integrating upstream main at `3725f6b`, CPU comparisons found identical
 results for 64 standard-provider routing cases and identical torch_npu argument

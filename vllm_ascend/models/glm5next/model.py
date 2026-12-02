@@ -664,7 +664,7 @@ class Glm5NextDecoderLayer(nn.Module):
         ):
             if norm_weight_fp32 is None:
                 norm_weight_fp32 = norm_weight if norm_weight.dtype == torch.float32 else norm_weight.float()
-            return torch.ops._C_ascend.npu_mega_mhc(
+            result = torch.ops._C_ascend.npu_mega_mhc(
                 x,
                 residual,
                 post,
@@ -680,6 +680,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 self.hc_eps,
                 self.mhc_post_mult_value,
             )
+            return result
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
             residual,

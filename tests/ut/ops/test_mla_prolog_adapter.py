@@ -191,8 +191,9 @@ def prepared(adapter, weights, vendor):
     return adapter.prepare_mla_prolog(**weights)
 
 
-def _inputs(weights, tokens=3, *, cache_quant=False, query_norm=True):
-    width = KV_LORA_RANK + (16 if cache_quant else 0)
+def _inputs(weights, tokens=3, *, cache_quant=False, query_norm=True, tile_size=128):
+    scale_width = KV_LORA_RANK // tile_size * (4 if tile_size == 128 else 2) if cache_quant else 0
+    width = KV_LORA_RANK + scale_width
     return dict(
         **weights,
         token_x=_bytes((tokens, HIDDEN_SIZE), 83).view(torch.float8_e4m3fn),
@@ -210,7 +211,7 @@ def _inputs(weights, tokens=3, *, cache_quant=False, query_norm=True):
         qc_qr_scale=1.0,
         kc_scale=1.0,
         **(
-            dict(ckvkr_repo_mode=1, quant_scale_repo_mode=1, tile_size=128, k_nope_clip_alpha=None)
+            dict(ckvkr_repo_mode=1, quant_scale_repo_mode=1, tile_size=tile_size, k_nope_clip_alpha=None)
             if cache_quant
             else {}
         ),
@@ -378,6 +379,31 @@ def test_zero_tokens_preserve_five_output_shapes_without_launch(
     assert not vendor.calls
 
 
+def test_zero_tokens_544_preserves_cache_without_launch(adapter, prepared, weights, vendor):
+    inputs = _inputs(weights, 0, cache_quant=True, tile_size=32)
+    inputs["kv_cache"].fill_(41)
+    before = inputs["kv_cache"].clone()
+    output = _forward(adapter, prepared, inputs)
+    assert output[0].shape == (0, NUM_HEADS, KV_LORA_RANK)
+    assert torch.equal(inputs["kv_cache"], before)
+    assert not vendor.calls
+
+
+def test_mqsmla_544_uses_temporary_528_vendor_cache(adapter, prepared, weights, vendor):
+    inputs = _inputs(weights, cache_quant=True, tile_size=32)
+    cache = inputs["kv_cache"]
+    cache_pointer = cache.data_ptr()
+    output = _forward(adapter, prepared, inputs)
+    assert len(output) == 5
+    assert cache.shape == (2, BLOCK_SIZE, 544)
+    assert cache.data_ptr() == cache_pointer
+    call = vendor.calls[-1]
+    assert call["kv_cache"].shape == (1, 16, 1, 528)
+    assert call["kv_cache"].dtype == torch.float8_e4m3fn
+    assert _storage(call["kv_cache"]) != _storage(cache)
+    torch.testing.assert_close(call["cache_index"], torch.arange(3, dtype=torch.int64))
+
+
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.uint8, torch.int8, torch.float8_e4m3fn])
 @pytest.mark.parametrize("rank", [3, 4])
 def test_cache_views_alias_original_storage(adapter, prepared, weights, cache_dtype, rank, vendor):
@@ -427,6 +453,7 @@ def test_unequal_norm_epsilons_rejected_at_prepare(adapter, weights, vendor):
         {"kv_cache_quant_mode": 1},
         {"cache_mode": "PA_NZ"},
         {"cache_mode": "PA"},
+        {"tile_size": 32},
         {"rmsnorm_epsilon_ckv": EPSILON * 2},
         {"rope_sin": torch.ones(3, 64, dtype=torch.bfloat16)},
         {"unknown_option": True},
@@ -443,7 +470,7 @@ def test_unsupported_combinations_do_not_launch(adapter, prepared, weights, chan
 @pytest.mark.parametrize(
     "change",
     [
-        {"tile_size": 32},
+        {"tile_size": 64},
         {"ckvkr_repo_mode": 0},
         {"quant_scale_repo_mode": 0},
         {"k_nope_clip_alpha": 0.9},
@@ -453,6 +480,15 @@ def test_unsupported_fp8_cache_modes_do_not_launch(adapter, prepared, weights, c
     inputs = _inputs(weights, cache_quant=True)
     inputs.update(change)
     with pytest.raises((ValueError, TypeError, NotImplementedError)):
+        _forward(adapter, prepared, inputs)
+    assert not vendor.calls
+
+
+@pytest.mark.parametrize(("tile_size", "width"), [(128, 544), (32, 528)])
+def test_fp8_cache_width_must_match_tile_size(adapter, prepared, weights, tile_size, width, vendor):
+    inputs = _inputs(weights, cache_quant=True, tile_size=tile_size)
+    inputs["kv_cache"] = torch.zeros((2, BLOCK_SIZE, width), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="kv_cache shape"):
         _forward(adapter, prepared, inputs)
     assert not vendor.calls
 

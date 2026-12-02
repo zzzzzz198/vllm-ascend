@@ -41,27 +41,7 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
 
 
 def _using_sparse_sfa_mqsmla(vllm_config, model_config) -> bool:
-    if vllm_config.cache_config.cache_dtype != "fp8":
-        return False
-    from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
-    from vllm_ascend.utils import model_uses_kpool_indexer
-
-    if not model_uses_kpool_indexer(model_config) or (
-        get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
-    ):
-        return False
-    text_config = getattr(model_config, "hf_text_config", None)
-    parallel_config = getattr(vllm_config, "parallel_config", None)
-    num_heads = getattr(text_config, "num_attention_heads", None)
-    tensor_parallel_size = getattr(parallel_config, "tensor_parallel_size", 1)
-    local_heads = num_heads // tensor_parallel_size if num_heads is not None else 0
-    return bool(
-        getattr(text_config, "kv_lora_rank", None) == 512
-        and getattr(text_config, "qk_rope_head_dim", None) == 0
-        and model_config.dtype == torch.bfloat16
-        and 1 <= local_heads <= 64
-        and getattr(parallel_config, "decode_context_parallel_size", 1) == 1
-    )
+    return False
 
 
 def _using_kv_store(vllm_config) -> bool:

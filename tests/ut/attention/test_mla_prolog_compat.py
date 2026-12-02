@@ -278,7 +278,7 @@ def routing():
     impl.enable_mlapo = False
     impl._process_weights_for_fused_prolog_v3 = Mock()
     impl._process_weights_for_fused_mlapo = Mock()
-    impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    impl._mla_prolog_backend = "cannbot"
     return SimpleNamespace(impl=impl, pp=pp, profile=profile, ascend=ascend, device_operator=device_operator)
 
 
@@ -292,15 +292,16 @@ def routing():
         ("cannbot", 0, "PROLOG_V3", "PrefillCacheHit", 1, "NATIVE"),
         ("cannbot", 0, "PROLOG_V3", "ChunkedPrefill", 1, "NATIVE"),
         ("cannbot", 0, "PROLOG_V3", "ChunkedPrefill", 0, "NATIVE"),
-        ("cannbot", 0, "PROLOG_V3", "SpecDecoding", 0, "NATIVE"),
+        ("cannbot", 0, "PROLOG_V3", "SpecDecoding", 0, "PROLOG_V3"),
+        ("cannbot", 0, "PROLOG_V3", "SpecDecoding", 2, "NATIVE"),
         ("cannbot", 0, "NATIVE", "DecodeOnly", 0, "NATIVE"),
         ("torch_npu", 0, "PROLOG_V3", "PrefillNoCache", 1, "PROLOG_V3"),
         ("cannbot", 64, "PROLOG_V3", "PrefillNoCache", 1, "PROLOG_V3"),
     ],
 )
-def test_cannbot_runtime_decode_only_policy(tokens, backend, rope, preprocess, state, prefills, expected):
+def test_cannbot_runtime_decode_and_speculative_policy(tokens, backend, rope, preprocess, state, prefills, expected):
     pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
-    states = SimpleNamespace(DecodeOnly="DecodeOnly")
+    states = SimpleNamespace(DecodeOnly="DecodeOnly", SpecDecoding="SpecDecoding")
     cls = _extract_class(
         SFA_PATH,
         "AscendSFAImpl",
@@ -320,6 +321,34 @@ def test_cannbot_runtime_decode_only_policy(tokens, backend, rope, preprocess, s
     if backend == "cannbot" and rope == 0 and preprocess == "PROLOG_V3":
         metadata.attn_state, metadata.num_prefills = "DecodeOnly", 0
         assert impl._runtime_preprocess_type(metadata, 128) is pp.PROLOG_V3
+
+
+def test_cannbot_mqsmla_uses_native_prefill_and_prolog_decode():
+    pp = SimpleNamespace(NATIVE=object(), PROLOG_V3=object(), MLAPO=object())
+    states = SimpleNamespace(
+        DecodeOnly="DecodeOnly",
+        SpecDecoding="SpecDecoding",
+        PrefillNoCache="PrefillNoCache",
+        PrefillCacheHit="PrefillCacheHit",
+        ChunkedPrefill="ChunkedPrefill",
+    )
+    cls = _extract_class(
+        SFA_PATH,
+        "AscendSFAImpl",
+        ["_runtime_preprocess_type", "_uses_cannbot_prolog"],
+        dict(PreprocessType=pp, AscendAttentionState=states, MLAPO_MAX_SUPPORTED_TOKENS=1024),
+    )
+    impl = cls()
+    impl.preprocess_type = pp.PROLOG_V3
+    impl._mla_prolog_backend = "cannbot"
+    impl.qk_rope_head_dim = 0
+    impl.use_sparse_sfa_mqsmla = True
+    for state in ("DecodeOnly", "SpecDecoding"):
+        metadata = SimpleNamespace(attn_state=state, num_prefills=0)
+        assert impl._runtime_preprocess_type(metadata, 240) is pp.PROLOG_V3
+    for state in ("PrefillNoCache", "PrefillCacheHit", "ChunkedPrefill"):
+        metadata = SimpleNamespace(attn_state=state, num_prefills=1)
+        assert impl._runtime_preprocess_type(metadata, 240) is pp.NATIVE
 
 
 @pytest.mark.parametrize("tokens", [1024, 1025])
@@ -357,6 +386,26 @@ def test_forward_selects_runtime_policy_before_prolog_dispatch():
     assert prolog_calls and all(choices[0].lineno < call.lineno for call in prolog_calls)
 
 
+def test_forward_indexer_contract_preserves_speculative_rows():
+    tree = ast.parse(SFA_PATH.read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendSFAImpl")
+    forward = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_forward_impl")
+    indexer_calls = [
+        node for node in ast.walk(forward) if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.indexer"
+    ]
+    assert len(indexer_calls) == 1
+    call = indexer_calls[0]
+    assert [ast.unparse(arg) for arg in call.args] == [
+        "hidden_states",
+        "q_c",
+        "k_hidden_states",
+        "indexer_attn_metadata",
+    ]
+    compute_topk = next(ast.unparse(keyword.value) for keyword in call.keywords if keyword.arg == "compute_topk")
+    assert "not self.skip_topk" in compute_topk
+    assert "has_local_query" in compute_topk
+
+
 @pytest.mark.parametrize("method", [None, DynamicMethod(), StaticMethod()])
 def test_a5_nope_non_mxfp8_remains_native(routing, method):
     impl = routing.impl
@@ -378,13 +427,24 @@ def test_non_a5_nope_mxfp8_remains_native(routing, monkeypatch):
     impl._process_weights_for_fused_prolog_v3.assert_not_called()
 
 
-@pytest.mark.parametrize("enforce_eager", [False, True])
-def test_default_nope_a5_mxfp8_selects_prolog(routing, enforce_eager):
+def test_nope_a5_mxfp8_uses_native_after_mlapo_removal(routing):
     impl = routing.impl
-    impl.vllm_config.model_config.enforce_eager = enforce_eager
-    assert impl._cannbot_config_unsupported_reasons() == []
-    assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.PROLOG_V3
-    impl._process_weights_for_fused_prolog_v3.assert_called_once_with()
+    impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    assert impl._mla_prolog_backend == "torch_npu"
+    assert not impl._uses_cannbot_prolog()
+    assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.NATIVE
+    impl._process_weights_for_fused_prolog_v3.assert_not_called()
+    impl._process_weights_for_fused_mlapo.assert_not_called()
+
+
+def test_mqsmla_uses_native_preprocessing_instead_of_cannbot_bridge(routing):
+    impl = routing.impl
+    impl.use_sparse_sfa_mqsmla = True
+    impl._mla_prolog_backend = impl._select_mla_prolog_backend()
+    assert impl._mla_prolog_backend == "torch_npu"
+    assert not impl._uses_cannbot_prolog()
+    assert impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.NATIVE
+    impl._process_weights_for_fused_prolog_v3.assert_not_called()
     impl._process_weights_for_fused_mlapo.assert_not_called()
 
 
@@ -562,7 +622,6 @@ def test_model_wrapper_and_piecewise_split_keep_mla_opaque():
         ("hardware", "A5"),
         ("rl", "RL"),
         ("pd", "PD"),
-        ("speculative", "speculative"),
         ("pcp", "parallel"),
         ("dcp", "parallel"),
         ("sp", "parallel"),
@@ -579,8 +638,6 @@ def test_unsupported_configuration_fails_without_prepare(routing, case, reason):
         impl.rl_weight_update_enabled = True
     elif case == "pd":
         config.kv_transfer_config = object()
-    elif case == "speculative":
-        config.speculative_config = object()
     elif case == "pcp":
         config.parallel_config.prefill_context_parallel_size = 2
     elif case == "dcp":
@@ -594,6 +651,12 @@ def test_unsupported_configuration_fails_without_prepare(routing, case, reason):
     with pytest.raises(ValueError, match=reason):
         impl._resolve_preprocess_type(torch.bfloat16)
     impl._process_weights_for_fused_prolog_v3.assert_not_called()
+
+
+def test_speculative_configuration_is_admitted(routing):
+    routing.impl.vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    assert routing.impl._resolve_preprocess_type(torch.bfloat16) is routing.pp.PROLOG_V3
+    routing.impl._process_weights_for_fused_prolog_v3.assert_called_once()
 
 
 @pytest.mark.parametrize("projection", ["fused_qkv_a_proj", "q_proj", "indexer"])

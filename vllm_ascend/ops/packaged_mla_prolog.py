@@ -9,6 +9,7 @@ MX scales cross this boundary as byte views, not E8M0 tensors (the vendor graph
 entry uses the same convention). The public vendor API owns capture dispatch.
 """
 
+import logging
 from functools import cache
 from importlib import import_module
 
@@ -18,6 +19,8 @@ MX_GROUP_SIZE = 32
 KV_LORA_RANK = 512
 CACHE_GROUP_SIZE = 128
 PACKED_CACHE_BYTES = KV_LORA_RANK + KV_LORA_RANK // CACHE_GROUP_SIZE * 4
+MQSMLA_CACHE_BYTES = KV_LORA_RANK + KV_LORA_RANK // MX_GROUP_SIZE * 2
+MQSMLA_SCALE_REPEATS = CACHE_GROUP_SIZE // MX_GROUP_SIZE
 
 
 LEGACY_DSL_OP_MODULE = "ops.quant_mla_prolog"
@@ -28,6 +31,11 @@ WEEKLY_MODE_ENUMS = (
     ("cache_mode", "CacheMode"),
     ("rope_mode", "RopeMode"),
 )
+
+
+@cache
+def _log_active(cache_width: int, tokens: int) -> None:
+    logging.getLogger("vllm").info("CANNBot MLA Prolog active: cache_width=%d tokens=%d.", cache_width, tokens)
 
 
 def _adapt_weekly_op(operation):
@@ -105,7 +113,11 @@ def _cache_view(kv_cache, mode):
         raise ValueError("quant_mla_prolog supports BF16 or packed FP8 C8 cache only")
     if kv_cache.ndim not in (3, 4) or not kv_cache.is_contiguous():
         raise ValueError("kv_cache must be contiguous PA_BSND storage; copies are not permitted")
-    width = KV_LORA_RANK if mode == 0 else PACKED_CACHE_BYTES
+    width = kv_cache.shape[-1]
+    if mode == 0 and width != KV_LORA_RANK:
+        raise ValueError(f"BF16 kv_cache width must be {KV_LORA_RANK}")
+    if mode == 3 and width not in (PACKED_CACHE_BYTES, MQSMLA_CACHE_BYTES):
+        raise ValueError(f"C8 kv_cache width must be {PACKED_CACHE_BYTES} or {MQSMLA_CACHE_BYTES}")
     expected = (*kv_cache.shape[:2], width) if kv_cache.ndim == 3 else (*kv_cache.shape[:2], 1, width)
     if tuple(kv_cache.shape) != expected:
         raise ValueError(f"kv_cache shape must be {expected}")
@@ -163,10 +175,23 @@ def _quant_mla_prolog_impl(
             return_qr=return_qr,
         )
     operation = _get_dsl_op()
+    # The 528B path keeps the original cache and slots unchanged. The 544B
+    # bridge isolates vendor writes in contiguous temporary rows so negative
+    # padding slots cannot touch the persistent cache.
+    temporary_cache = None
+    vendor_cache = cache_view
+    vendor_cache_index = cache_index
+    if kv_cache_quant_mode == 3 and kv_cache.shape[-1] == MQSMLA_CACHE_BYTES:
+        tokens = x.shape[0]
+        temporary_block_size = max(16, (tokens + 15) // 16 * 16)
+        temporary_cache = torch.empty(
+            (1, temporary_block_size, 1, PACKED_CACHE_BYTES), dtype=torch.uint8, device=kv_cache.device
+        )
+        vendor_cache = temporary_cache.view(torch.float8_e4m3fn)
+        vendor_cache_index = torch.arange(tokens, dtype=cache_index.dtype, device=cache_index.device)
     # Do not call a private/native entry or retry after a potentially mutating
-    # failure. A compatible public API detects stream capture itself. During
-    # capture/replay, the caller must provide in-range, unique nonnegative slots
-    # (negative slots are padding), just as for native cache-writing operators.
+    # failure. A compatible public API detects stream capture itself. Direct
+    # cache writers require in-range, unique nonnegative slots during replay.
     q, q_scale, qr, qr_scale = operation(
         x=x,
         wqa=wqa,
@@ -179,8 +204,8 @@ def _quant_mla_prolog_impl(
         descale_wkva=descale_wkva.view(torch.float8_e8m0fnu),
         norm_weight_qa=norm_weight_qa,
         norm_weight_kva=norm_weight_kva,
-        kv_cache=cache_view,
-        cache_index=cache_index,
+        kv_cache=vendor_cache,
+        cache_index=vendor_cache_index,
         quant_scale_kv=None,
         rope_sin=None,
         rope_cos=None,
@@ -193,8 +218,31 @@ def _quant_mla_prolog_impl(
         rope_mode=0,
         return_qr=return_qr,
     )
+    if temporary_cache is not None:
+        tokens = x.shape[0]
+        cache_bytes = cache_view.view(torch.uint8).view(-1, MQSMLA_CACHE_BYTES)
+        temporary_bytes = temporary_cache.view(-1, PACKED_CACHE_BYTES)[:tokens]
+        converted_scales = (
+            temporary_bytes[:, KV_LORA_RANK:]
+            .view(torch.float32)
+            .repeat_interleave(MQSMLA_SCALE_REPEATS, dim=-1)
+            .to(torch.bfloat16)
+            .view(torch.uint8)
+        )
+        # A static loop serializes slot 0 with padding rows mapped to row 0.
+        # Invalid rows read and rewrite the current row 0, never vendor data.
+        for token in range(tokens):
+            slot = cache_index[token]
+            target_index = slot.clamp(min=0).reshape(1)
+            target = cache_bytes.index_select(0, target_index)
+            valid = slot >= 0
+            payload = torch.where(valid, temporary_bytes[token, :KV_LORA_RANK], target[0, :KV_LORA_RANK])
+            scales = torch.where(valid, converted_scales[token], target[0, KV_LORA_RANK:])
+            updated = torch.cat((payload, scales), dim=-1).unsqueeze(0)
+            cache_bytes.index_copy_(0, target_index, updated)
     if qr_scale.dtype != torch.float8_e8m0fnu:
         raise TypeError("CANNBot query-norm scales must be E8M0")
+    _log_active(kv_cache.shape[-1], x.shape[0])
     return q, q_scale, qr, qr_scale.view(torch.uint8)
 
 

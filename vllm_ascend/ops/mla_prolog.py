@@ -165,12 +165,17 @@ def prepare_mla_prolog(
     )
 
 
-def _validate_cache(cache: torch.Tensor, mode: int, device: torch.device) -> None:
+def _validate_cache(cache: torch.Tensor, mode: int, device: torch.device, tile_size: int) -> None:
     _require(
         isinstance(cache, torch.Tensor) and cache.ndim in (3, 4),
         "kv_cache must have (blocks,block_size[,1],width) shape",
     )
-    width = KV_LORA_RANK if mode == 0 else PACKED_CACHE_BYTES
+    if mode == 0:
+        width = KV_LORA_RANK
+    elif tile_size == CACHE_GROUP_SIZE:
+        width = PACKED_CACHE_BYTES
+    else:
+        width = KV_LORA_RANK + (KV_LORA_RANK // MX_GROUP_SIZE) * 2
     blocks, block_size = cache.shape[:2]
     _require(
         blocks > 0
@@ -244,7 +249,8 @@ def _cannbot_forward(
         and quant_scale_repo_mode == repo_mode,
         "cache repository modes do not match kv_cache_quant_mode",
     )
-    _require(type(tile_size) is int and tile_size == CACHE_GROUP_SIZE, "FP8 cache group size must be 128")
+    tile_sizes = (CACHE_GROUP_SIZE, MX_GROUP_SIZE) if kv_cache_quant_mode == 3 else (CACHE_GROUP_SIZE,)
+    _require(type(tile_size) is int and tile_size in tile_sizes, f"cache group size must be one of {tile_sizes}")
     cq_eps = prepared.norm_eps if rmsnorm_epsilon_cq is None else rmsnorm_epsilon_cq
     ckv_eps = prepared.norm_eps if rmsnorm_epsilon_ckv is None else rmsnorm_epsilon_ckv
     _require(_epsilon(cq_eps, ckv_eps) == prepared.norm_eps, "RMSNorm epsilon changed after prepare")
@@ -290,7 +296,7 @@ def _cannbot_forward(
     )
     _tensor("cache_index", cache_index, (tokens,), (torch.int64,), device, contiguous=True)
     # Validate now, but pass the ORIGINAL cache through the mutable dispatcher.
-    _validate_cache(kv_cache, kv_cache_quant_mode, device)
+    _validate_cache(kv_cache, kv_cache_quant_mode, device, tile_size)
     q_shape = (tokens, prepared.num_heads, KV_LORA_RANK)
     qr_shape = (tokens, prepared.q_lora_rank) if query_norm_flag else (0,)
     ds_shape = (tokens, prepared.q_lora_rank // MX_GROUP_SIZE) if query_norm_flag else (0,)

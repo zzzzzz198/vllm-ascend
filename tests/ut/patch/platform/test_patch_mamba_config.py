@@ -69,15 +69,15 @@ def test_sparse_indexer_without_kpool_uses_generic_layout():
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,kpool,a5,expected",
+    "cache_dtype,kpool,a5",
     [
-        ("int8", True, True, False),
-        ("fp8", False, True, False),
-        ("fp8", True, False, False),
-        ("fp8", True, True, True),
+        ("int8", True, True),
+        ("fp8", False, True),
+        ("fp8", True, False),
+        ("fp8", True, True),
     ],
 )
-def test_mqsmla_gate_is_model_hardware_and_dtype_specific(cache_dtype, kpool, a5, expected):
+def test_mqsmla_gate_is_disabled_for_combined_serving_performance(cache_dtype, kpool, a5):
     model_config = _model_config(
         index_topk=2048,
         num_attention_heads=4,
@@ -95,7 +95,7 @@ def test_mqsmla_gate_is_model_hardware_and_dtype_specific(cache_dtype, kpool, a5
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=SimpleNamespace(device_adaptor_family=family),
     ):
-        assert _using_sparse_sfa_mqsmla(config, model_config) is expected
+        assert _using_sparse_sfa_mqsmla(config, model_config) is False
 
 
 @pytest.mark.parametrize("index_kpool", [None, 0, 1, "4"])
@@ -251,7 +251,7 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
             assert config.cache_config.mamba_block_size == expected_mamba_block_size
 
 
-def test_kpool_mqsmla_uses_544_byte_hybrid_pages():
+def test_kpool_mqsmla_selection_keeps_standard_c8_pages():
     config = _config(mamba_cache_mode="align")
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1)
     config.cache_config.cache_dtype = "fp8"
@@ -289,8 +289,8 @@ def test_kpool_mqsmla_uses_544_byte_hybrid_pages():
     ):
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
 
-    assert config.cache_config.block_size == 8448
-    assert config.cache_config.mamba_page_size_padded == 8448 * 544
+    assert config.cache_config.block_size == 8704
+    assert config.cache_config.mamba_page_size_padded == 8704 * 528
 
 
 @pytest.mark.parametrize(

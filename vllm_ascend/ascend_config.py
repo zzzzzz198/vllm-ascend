@@ -26,7 +26,6 @@ from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-import torch
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
@@ -1006,20 +1005,8 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
-        text_config = getattr(vc.model_config, "hf_text_config", None)
-        num_heads = getattr(text_config, "num_attention_heads", None)
-        local_heads = num_heads // vc.parallel_config.tensor_parallel_size if num_heads is not None else 0
-        self.use_sparse_sfa_mqsmla = bool(
-            self.enable_sparse_sfa_c8
-            and cache_dtype == "fp8"
-            and model_uses_kpool_indexer(vc.model_config)
-            and get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
-            and getattr(text_config, "kv_lora_rank", None) == 512
-            and getattr(text_config, "qk_rope_head_dim", None) == 0
-            and vc.model_config.dtype == torch.bfloat16
-            and 1 <= local_heads <= 64
-            and getattr(vc.parallel_config, "decode_context_parallel_size", 1) == 1
-        )
+        # MQSMLA's integrated path regresses combined serving performance.
+        self.use_sparse_sfa_mqsmla = False
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
