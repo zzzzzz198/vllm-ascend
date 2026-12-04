@@ -232,6 +232,7 @@ def compile_hybrid(
         diagonal=diagonal,
         strided_history=strided_history,
         vector_checkpoint=vector_checkpoint,
+        compact_records=len(layout) == 8 and layout[7],
         output_k_group=output_k_group,
         tokens=tokens,
         heads=64,
@@ -243,7 +244,7 @@ def compile_hybrid(
         def _compile_artifact(self, *args, **kwargs):
             lower = super()._compile_artifact
             helpers, shared_bytes, callee_fields = compose(
-                cfg, layout, lambda f: lower(f, *args[1:], **kwargs), part=part, reuse_weights=reuse_weights
+                cfg, layout[:7], lambda f: lower(f, *args[1:], **kwargs), part=part, reuse_weights=reuse_weights
             )
             artifact = lower(*args, **kwargs)
             for symbol, func in list(artifact.device_mod.functions.items()):
@@ -285,11 +286,14 @@ class WholeKDA:
     same verification length T in [1, 16]. Prepare metadata with the scheduler.
     """
 
+    compact_record_capacity: int | None = None
+
     def __init__(self, layer, batch=None, *, vendor_gemm=False, fuse_output=True):
         import torch
         import torch_npu
 
-        if len(layer.kv_cache) == 2:
+        compact_records = len(layer.kv_cache) == 2
+        if compact_records:
             conv, state = layer.kv_cache
             corr = layer.recoverssm_records.correction
             kg = layer.recoverssm_records.key_gate
@@ -316,7 +320,13 @@ class WholeKDA:
         if any(stride % width for stride, width in zip(strides, widths)):
             raise ValueError("Cache strides must be multiples of the corresponding head width")
         # Record pages can be sized for a longer window than the current request.
-        layout = tuple(stride // width for stride, width in zip(strides, widths)) + (corr.shape[2], kg.shape[2])
+        layout = tuple(stride // width for stride, width in zip(strides, widths)) + (
+            corr.shape[2],
+            kg.shape[2],
+            compact_records,
+        )
+        if compact_records:
+            self.compact_record_capacity = min(corr.shape[0], kg.shape[0])
         self.tokens_capacity = min(conv.shape[1] - 2, corr.shape[2], kg.shape[2])
         self.atlas_850e = torch.npu.get_device_name(conv.device) == "Ascend950DT_9581"
         self.config = (layer.o_norm.eps, layer.kda_lower_bound, layout)
@@ -392,6 +402,8 @@ class WholeKDA:
         if metadata.dtype != torch.int32 or not metadata.is_contiguous() or metadata.device != x.device:
             raise ValueError("Expected contiguous int32 metadata on the input device")
         batch = metadata.shape[1]
+        if self.compact_record_capacity is not None and batch > self.compact_record_capacity:
+            raise ValueError("Batch exceeds the number of compact ReplaySSM record slots")
         tokens, remainder = divmod(rows, batch)
         if remainder or not 1 <= tokens <= min(16, self.tokens_capacity):
             raise ValueError("Expected 1–16 uniform tokens per request within the bound cache capacity")

@@ -37,6 +37,7 @@ def small_batch_program(
     kg_shape: tuple[object, ...]
     metadata_shape: tuple[object, ...]
     paged = page_layout is not None
+    compact_records = getattr(c, "compact_records", False)
     strided_history = paged and strided_history
     if paged:
         conv_stride, conv_row, state_stride, corr_stride, kg_stride, corr_head_stride, kg_head_stride = page_layout
@@ -169,11 +170,13 @@ def small_batch_program(
                 for q in T.Serial(3):
                     T.copy(P[b * L : (b + 1) * L, (q * H + h) * D : (q * H + h + 1) * D], window[q, 3 : L + 3, :])
                     if strided_history:
-                        offset = Accepted[0, b] * conv_stride + (Accepted[2, b] - 1) * conv_row + q * H + h
+                        accepted = T.max(Accepted[2, b], 1) if compact_records else Accepted[2, b]
+                        offset = Accepted[0, b] * conv_stride + (accepted - 1) * conv_row + q * H + h
                         T.copy(CS[offset // conv_row : offset // conv_row + 3, offset % conv_row, :], window[q, :3, :])
                     elif paged:
                         for tap in T.Unroll(3):
-                            offset = Accepted[0, b] * conv_stride + (Accepted[2, b] - 1 + tap) * conv_row + q * H + h
+                            accepted = T.max(Accepted[2, b], 1) if compact_records else Accepted[2, b]
+                            offset = Accepted[0, b] * conv_stride + (accepted - 1 + tap) * conv_row + q * H + h
                             T.copy(CS[offset, :], window[q, tap, :])
                     elif direct_history:
                         # The accepted prefix selects three consecutive rows from the rollback cache.
@@ -229,16 +232,18 @@ def small_batch_program(
                         for q, t, j in T.Parallel(3, L, D):
                             conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
                 for q in T.Serial(3):
-                    if strided_history:
-                        offset = Accepted[0, b] * conv_stride + q * H + h
-                        T.copy(
-                            window[q, 1 : L + 3, :],
-                            CS[offset // conv_row : offset // conv_row + L + 2, offset % conv_row, :],
-                        )
-                    elif paged:
-                        for row in T.Unroll(L + 2):
-                            offset = Accepted[0, b] * conv_stride + row * conv_row + q * H + h
-                            T.copy(window[q, row + 1, :], CS[offset, :])
+                    if paged:
+                        if not compact_records or Accepted[2, b] > 0:
+                            if strided_history:
+                                offset = Accepted[0, b] * conv_stride + q * H + h
+                                T.copy(
+                                    window[q, 1 : L + 3, :],
+                                    CS[offset // conv_row : offset // conv_row + L + 2, offset % conv_row, :],
+                                )
+                            else:
+                                for row in T.Unroll(L + 2):
+                                    offset = Accepted[0, b] * conv_stride + row * conv_row + q * H + h
+                                    T.copy(window[q, row + 1, :], CS[offset, :])
                     else:
                         T.copy(window[q, 1 : L + 3, :], CS[b + 1, :, (q * H + h) * D : (q * H + h + 1) * D])
                 if not packed_output_gate:
@@ -523,12 +528,19 @@ def small_batch_program(
                     with T.SimtVF(threads=128):
                         for t, v in T.Parallel(L, D):
                             y[t, v] = yf[t, v]
+                if compact_records and Accepted[2, b] <= 0:
+                    with T.SimtVF(threads=128):
+                        for t, v in T.Parallel(L, D):
+                            y[t, v] = 0
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
-                    cr = Accepted[1, b] * corr_stride + h * corr_head_stride
-                    kr = Accepted[1, b] * kg_stride + h * kg_head_stride
-                    T.copy(corr, Correction[cr : cr + L, :])
-                    T.copy(kg, KG[kr : kr + L, :])
+                    if not compact_records or Accepted[2, b] > 0:
+                        # The GLM commit kernel addresses records by batch row.
+                        record = b if compact_records else Accepted[1, b]
+                        cr = record * corr_stride + h * corr_head_stride
+                        kr = record * kg_stride + h * kg_head_stride
+                        T.copy(corr, Correction[cr : cr + L, :])
+                        T.copy(kg, KG[kr : kr + L, :])
                 else:
                     T.copy(corr, Correction[b + 1, h, :, :])
                     T.copy(kg, KG[b + 1, h, :, :])

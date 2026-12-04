@@ -34,7 +34,11 @@ Bind the weights and cache storage before capturing an NPU graph.
 The binding infers `T` from the number of input rows and requests. Each
 request uses the same `T`, and the bound caches must have sufficient capacity.
 Supply valid page IDs and accepted lengths for the available convolution history.
-Correction and key/gate records are written on the checkpoint page.
+With four cache tensors, correction and key/gate records are written on the
+checkpoint page. With GLM's separate RecoverSSM record buffers, the middle
+stage writes records by request row because the commit kernel consumes those
+rows in batch order. GLM reserves page zero and uses a zero accepted length
+for dummy rows to keep their cache entries unchanged.
 
 The projection and recurrent stages specialize for the verification length.
 At small batch sizes, the recurrent stage can compute just the two within-head

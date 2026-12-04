@@ -247,7 +247,8 @@ def test_custom_op_fake_tensor_and_compile(compilations):
             (10, 16),
         )
     ]
-    + [(8, 10, True, False), (32, 10, True, False), (4, 6, False, True)],
+    + [(8, 10, True, False), (32, 10, True, False)]
+    + [(batch, 6, False, True) for batch in (1, 4, 10)],
 )
 @torch.inference_mode()
 def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendor_gemm, model_layout):
@@ -262,6 +263,11 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
     native.cs_base[1:, 3:] = torch.randn_like(native.cs_base[1:, 3:]) * 0.25
     native.reset()
     checkpoint = native.state.clone()
+    checkpoint_ids = native.indices
+    if model_layout:
+        # Physical checkpoint IDs can exceed the compact record buffer size.
+        checkpoint_ids = checkpoint_ids + checkpoint.shape[0]
+        checkpoint = torch.cat((torch.zeros_like(checkpoint), checkpoint))
     projection = native.project()
     expected = native()
 
@@ -307,33 +313,34 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
         layer.recoverssm_records = SimpleNamespace(correction=correction, key_gate=kg)
         layer._merged_conv_weight = native.cw
         del layer.o_proj
-    metadata = torch.stack((conv_ids, native.indices, native.accepted))
-    verify = WholeKDA(layer, vendor_gemm=vendor_gemm, fuse_output=not model_layout)
+    metadata = torch.stack((conv_ids, checkpoint_ids, native.accepted))
+    fuse_output = not model_layout or batch != 4
+    verify = WholeKDA(layer, vendor_gemm=vendor_gemm, fuse_output=fuse_output)
     workspace = verify.allocate(native.x)
     for scratch in workspace:
         scratch.fill_(float("nan"))
 
     def check_result(output):
         torch.npu.synchronize()
-        if model_layout:
+        if not fuse_output:
             output = torch.nn.functional.linear(output, inputs["w_o"])
+        record_slice = slice(0, batch) if model_layout else slice(1, batch + 1)
+        unused_record = batch if model_layout else 0
         check_errors(
             {
                 "in_proj": relative_error(workspace[0][: len(projection)], projection),
                 "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
                 "o_proj": relative_error(output, expected),
                 "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
-                # The native reference stores records in request order. WholeKDA
-                # stores the same records on the explicitly supplied checkpoint pages.
-                "correction": relative_error(correction[1:, :, :tokens], native.correction[:batch]),
-                "kg": relative_error(kg[1:, :, :tokens], native.kg[:batch]),
+                "correction": relative_error(correction[record_slice, :, :tokens], native.correction[:batch]),
+                "kg": relative_error(kg[record_slice, :, :tokens], native.kg[:batch]),
             }
         )
         torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
         assert conv[0].count_nonzero().item() == 0
         if padded_storage is not None and padding is not None:
             assert padded_storage[padding].isnan().all().item()
-        assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
+        assert correction[unused_record].isnan().all().item() and kg[unused_record].isnan().all().item()
         assert correction[:, :, tokens:].isnan().all().item() and kg[:, :, tokens:].isnan().all().item()
 
     check_result(verify(native.x, metadata, workspace))
@@ -348,3 +355,13 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
         scratch.fill_(float("nan"))
     graph.replay()
     check_result(output)
+
+    if model_layout:
+        metadata[:, -1].zero_()
+        correction.fill_(float("nan"))
+        kg.fill_(float("nan"))
+        result = verify(native.x, metadata, workspace)
+        assert result[-tokens:].count_nonzero().item() == 0
+        assert conv[0].count_nonzero().item() == 0
+        assert correction[batch - 1].isnan().all().item()
+        assert kg[batch - 1].isnan().all().item()

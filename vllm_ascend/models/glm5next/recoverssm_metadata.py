@@ -225,13 +225,12 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         ):
             return
         conv = metadata.spec_decode_metadata.spec_causal_conv1d
-        metadata.whole_kda = torch.stack(
-            (
-                conv.cache_indices[:count],
-                metadata.spec_state_indices_tensor[:count, 0],
-                conv.num_accepted_tokens[:count],
-            )
-        ).to(torch.int32)
+        conv_pages = conv.cache_indices[:count].clamp_min(0)
+        state_pages = metadata.spec_state_indices_tensor[:count, 0].clamp_min(0)
+        # Idle DP ranks can receive dummy requests on the reserved null page.
+        # A zero accepted length keeps their WholeKDA cache bindings read-only.
+        accepted = conv.num_accepted_tokens[:count].masked_fill((conv_pages == 0) | (state_pages == 0), 0)
+        metadata.whole_kda = torch.stack((conv_pages, state_pages, accepted)).to(torch.int32)
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
         metadata = super().build_for_cudagraph_capture(common_attn_metadata)
