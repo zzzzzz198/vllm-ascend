@@ -10,8 +10,35 @@ import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
-from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
+from vllm_ascend.models.glm5next.recoverssm_metadata import (
+    AscendKDARecoverSSMMetadataBuilder,
+    Glm5NextRecoverSSMMetadataBuilder,
+)
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+
+
+@pytest.mark.parametrize(
+    ("offsets", "num_decodes", "uses_whole_kda"),
+    [([0, 6, 12], 0, True), ([0, 5, 12], 0, False), ([0, 6, 12, 13], 1, False)],
+)
+def test_whole_kda_metadata_requires_uniform_speculative_requests(monkeypatch, offsets, num_decodes, uses_whole_kda):
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    builder.num_spec = 5
+    conv = SimpleNamespace(cache_indices=torch.tensor([3, 4]), num_accepted_tokens=torch.tensor([1, 1]))
+    metadata = SimpleNamespace(
+        num_spec_decodes=2,
+        num_prefills=0,
+        num_decodes=num_decodes,
+        num_actual_tokens=offsets[-1],
+        spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv),
+        spec_state_indices_tensor=torch.tensor([[7], [9]]),
+    )
+    monkeypatch.setattr(AscendKDARecoverSSMMetadataBuilder, "_build_conv_metadata", Mock())
+    builder._build_conv_metadata(SimpleNamespace(query_start_loc_cpu=torch.tensor(offsets)), metadata, None)
+    if uses_whole_kda:
+        torch.testing.assert_close(metadata.whole_kda, torch.tensor([[3, 4], [7, 9], [1, 1]], dtype=torch.int32))
+    else:
+        assert not hasattr(metadata, "whole_kda")
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])

@@ -23,7 +23,11 @@ class AscendKDARecords(KDARecoverSSMRecords):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        store_raw_gate: bool = False,
     ) -> "AscendKDARecords":
         records = KDARecoverSSMRecords.allocate(max_num_reqs, num_heads, spec_query_len, head_dim, dtype, device)
+        if store_raw_gate:
+            return cls(records.correction, records.key_gate, None, None)
         decay, normalized_key = allocate_kda_verify_caches(records.key_gate)
         return cls(records.correction, records.key_gate, decay, normalized_key)
