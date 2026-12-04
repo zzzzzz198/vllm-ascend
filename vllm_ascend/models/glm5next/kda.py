@@ -583,7 +583,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
-        self._whole_kda = None
+        if self._whole_kda is not None:
+            self._whole_kda.refresh_weights(self)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -637,6 +638,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         logger.info_once(
             "WholeKDA active on GLM-5.3-Flash (TileLang output projection: %s).", self._whole_kda.fuse_output
         )
+        if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            logger.info_once(
+                "WholeKDA captured in GLM-5.3-Flash FULL decode graph (%d request slots).", metadata.shape[1]
+            )
         if output_buffer is None and rows == hidden_states.shape[0]:
             return result
         if output_buffer is None:
@@ -653,9 +658,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if (
             whole_kda_metadata is not None
             and self._whole_kda_supported
-            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+            and (
+                forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+                or getattr(attn_metadata, "whole_kda_graph", False)
+            )
             and hidden_states.dtype == torch.bfloat16
-            and hidden_states.shape[0] >= attn_metadata.num_actual_tokens
+            and hidden_states.shape[0] >= whole_kda_metadata.shape[1] * (self.num_spec + 1)
         ):
             result = self._forward_whole_kda(hidden_states, whole_kda_metadata, output_buffer)
             if result is not None:

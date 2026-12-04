@@ -290,7 +290,6 @@ class WholeKDA:
 
     def __init__(self, layer, batch=None, *, vendor_gemm=False, fuse_output=True):
         import torch
-        import torch_npu
 
         compact_records = len(layer.kv_cache) == 2
         if compact_records:
@@ -337,33 +336,48 @@ class WholeKDA:
                 raise ValueError("Cache ends in an incomplete head row")
             return t.as_strided((size // width, width), (width, 1))
 
+        self.conv, self.state, self.corr, self.kg = [
+            flat(t, w) for t, w in zip((conv, state, corr, kg), (128, 128, 128, 256))
+        ]
+        self._vendor_gemm = vendor_gemm
+        self.fuse_output = fuse_output
+        self.refresh_weights(layer)
+        if not fuse_output:
+            # The input and middle launch adapters share the output ABI.
+            # They never dereference this view.
+            self.wo = self.win.view(-1)[: 8192 * 4096].view(8192 // 16, 4096, 16)
+
+    def refresh_weights(self, layer):
+        """Refresh packed weights in place so captured graphs retain valid pointers."""
+        import torch
+        import torch_npu
+
         def weight(module):
             if module.weight.dtype != torch.bfloat16:
                 raise ValueError("WholeKDA requires BF16 projection weights")
             return torch_npu.npu_format_cast(module.weight, 2).contiguous()
 
-        self._vendor_gemm = vendor_gemm
-        self.fuse_output = fuse_output
         input_weight = weight(layer.in_proj_qkvbfg_a)
-        self.win = pack_weight(input_weight, 0, 0)
-        if vendor_gemm:
-            self._input_weight_t = input_weight.t()
-        if fuse_output:
+        values = {
+            "win": pack_weight(input_weight, 0, 0),
+            "wf": weight(layer.f_b_proj).reshape(32, 256, 128),
+            "wg": weight(layer.g_b_proj).reshape(32, 256, 128),
+            "a": layer.A_log.reshape(64).float().contiguous(),
+            "dt": layer.dt_bias.reshape(64, 128).float().contiguous(),
+            "nw": layer.o_norm.weight.reshape(128).bfloat16().contiguous(),
+        }
+        if self._vendor_gemm:
+            values["_input_weight_t"] = input_weight.t()
+        if self.fuse_output:
             output_weight = weight(layer.o_proj)
-            self.wo = pack_weight(output_weight, 0, 0)
-            if vendor_gemm:
-                self._output_weight_t = output_weight.t()
-        else:
-            # The input and middle launch adapters share the output ABI.
-            # They never dereference this view.
-            self.wo = self.win.view(-1)[: 8192 * 4096].view(8192 // 16, 4096, 16)
-        self.wf = weight(layer.f_b_proj).reshape(32, 256, 128)
-        self.wg = weight(layer.g_b_proj).reshape(32, 256, 128)
+            values["wo"] = pack_weight(output_weight, 0, 0)
+            if self._vendor_gemm:
+                values["_output_weight_t"] = output_weight.t()
         merged_conv = getattr(layer, "_merged_conv_weight", None)
         if merged_conv is not None:
-            self.cw = merged_conv.reshape(4, 3, 64, 128).permute(2, 1, 0, 3).contiguous()
+            values["cw"] = merged_conv.reshape(4, 3, 64, 128).permute(2, 1, 0, 3).contiguous()
         else:
-            self.cw = (
+            values["cw"] = (
                 torch.stack(
                     [m.weight.reshape(64, 128, 4) for m in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d)], dim=1
                 )
@@ -371,12 +385,12 @@ class WholeKDA:
                 .bfloat16()
                 .contiguous()
             )
-        self.a = layer.A_log.reshape(64).float().contiguous()
-        self.dt = layer.dt_bias.reshape(64, 128).float().contiguous()
-        self.nw = layer.o_norm.weight.reshape(128).bfloat16().contiguous()
-        self.conv, self.state, self.corr, self.kg = [
-            flat(t, w) for t, w in zip((conv, state, corr, kg), (128, 128, 128, 256))
-        ]
+        for name, value in values.items():
+            previous = getattr(self, name, None)
+            if previous is None:
+                setattr(self, name, value)
+            else:
+                previous.copy_(value)
 
     @staticmethod
     def allocate(x):
