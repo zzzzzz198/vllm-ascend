@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
+from vllm.config import CUDAGraphMode
 
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
@@ -109,8 +110,9 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         metadata.non_spec_prefill_metadata = None
         metadata.non_spec_decode_metadata = None
         metadata.spec_decode_metadata = None
+        staged = False
         if metadata.num_spec_decodes:
-            self._stage_spec(metadata, m.num_reqs)
+            staged = self._stage_spec(metadata, m.num_reqs)
             state_indices = metadata.spec_state_indices_tensor[:, 0]
             starts = metadata.spec_query_start_loc
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
@@ -148,6 +150,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
                 ),
                 actual_seq_lengths=_build_actual_seq_lengths(starts, metadata.num_decodes),
             )
+        return staged
 
     def _build_prefill_chunk_metadata(self, m, metadata, num_decode_draft_tokens_cpu):
         # Remove decode rows and rebase prefill offsets before building chunk metadata.
@@ -182,7 +185,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             # State rows use max_num_seqs; offset/acceptance rows use the capture limit.
             or batch_size > min(self.spec_state_indices_tensor.shape[0], self.decode_cudagraph_max_bs)
         ):
-            return
+            return False
         # TODO: Fuse staging with an Ascend Triton kernel; upstream currently requires CUDA tensors.
         count = metadata.num_spec_decodes
         states = self.spec_state_indices_tensor[:batch_size]
@@ -201,21 +204,31 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             state_indices=states,
             query_start_loc=starts,
         )
+        return True
 
 
 class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
+    _whole_kda_full_decode = False
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        self._whole_kda_full_decode = (
+            self.use_full_cuda_graph
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and not getattr(vllm_config.speculative_config, "enable_adaptive_verification", False)
+        )
+        self._whole_kda_graph_inputs: dict[int, torch.Tensor] = {}
 
     def build(self, *args, **kwargs):
         return self._attach_pcp_permutation(super().build(*args, **kwargs))
 
     def _build_conv_metadata(self, m, metadata, num_decode_draft_tokens_cpu):
-        super()._build_conv_metadata(m, metadata, num_decode_draft_tokens_cpu)
+        staged = super()._build_conv_metadata(m, metadata, num_decode_draft_tokens_cpu)
         count = metadata.num_spec_decodes
         tokens = self.num_spec + 1
+        graph_input = self._whole_kda_graph_inputs.get(m.num_reqs) if self._whole_kda_full_decode else None
         if (
             not count
             or metadata.num_prefills
@@ -223,6 +236,8 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
             or metadata.num_actual_tokens != count * tokens
             or not bool((m.query_start_loc_cpu[: count + 1].diff() == tokens).all())
         ):
+            if graph_input is not None:
+                graph_input.zero_()
             return
         conv = metadata.spec_decode_metadata.spec_causal_conv1d
         conv_pages = conv.cache_indices[:count].clamp_min(0)
@@ -230,11 +245,24 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         # Idle DP ranks can receive dummy requests on the reserved null page.
         # A zero accepted length keeps their WholeKDA cache bindings read-only.
         accepted = conv.num_accepted_tokens[:count].masked_fill((conv_pages == 0) | (state_pages == 0), 0)
-        metadata.whole_kda = torch.stack((conv_pages, state_pages, accepted)).to(torch.int32)
+        rows = torch.stack((conv_pages, state_pages, accepted)).to(torch.int32)
+        metadata.whole_kda = rows
+        if self._whole_kda_full_decode and staged:
+            # A FULL graph retains the metadata tensor's address across replays.
+            # Request padding shares the reserved null page and never writes it.
+            if graph_input is None:
+                graph_input = rows.new_empty((3, m.num_reqs))
+                self._whole_kda_graph_inputs[m.num_reqs] = graph_input
+            graph_input[:, :count].copy_(rows)
+            graph_input[:, count:].zero_()
+            metadata.whole_kda = graph_input
+            metadata.whole_kda_graph = True
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
         metadata = super().build_for_cudagraph_capture(common_attn_metadata)
-        # Capture requests may share a placeholder page. WholeKDA writes each
-        # supplied page, so use native verification for these dummy requests.
-        metadata.whole_kda = None
+        if getattr(metadata, "whole_kda_graph", False):
+            # Capturing the real launch sequence must leave cache pages untouched.
+            metadata.whole_kda.zero_()
+        else:
+            metadata.whole_kda = None
         return metadata

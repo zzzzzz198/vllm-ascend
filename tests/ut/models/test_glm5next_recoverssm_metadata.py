@@ -45,6 +45,41 @@ def test_whole_kda_metadata_requires_uniform_speculative_requests(
         assert not hasattr(metadata, "whole_kda")
 
 
+def test_whole_kda_full_decode_updates_captured_metadata_in_place(monkeypatch):
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    builder.num_spec = 5
+    builder._whole_kda_full_decode = True
+    builder._whole_kda_graph_inputs = {}
+    monkeypatch.setattr(AscendKDARecoverSSMMetadataBuilder, "_build_conv_metadata", Mock(return_value=True))
+
+    def build(conv_page, checkpoint_page):
+        conv = SimpleNamespace(cache_indices=torch.tensor([conv_page]), num_accepted_tokens=torch.tensor([1]))
+        metadata = SimpleNamespace(
+            num_spec_decodes=1,
+            num_prefills=0,
+            num_decodes=0,
+            num_actual_tokens=6,
+            spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv),
+            spec_state_indices_tensor=torch.tensor([[checkpoint_page]]),
+        )
+        common = SimpleNamespace(num_reqs=4, query_start_loc_cpu=torch.tensor([0, 6, 6, 6, 6]))
+        builder._build_conv_metadata(common, metadata, None)
+        return metadata
+
+    initial = build(3, 7)
+    monkeypatch.setattr(AscendKDARecoverSSMMetadataBuilder, "build_for_cudagraph_capture", Mock(return_value=initial))
+    captured = builder.build_for_cudagraph_capture(None)
+    assert captured.whole_kda_graph
+    assert captured.whole_kda.count_nonzero().item() == 0
+
+    replay = build(11, 29)
+    assert replay.whole_kda_graph
+    assert replay.whole_kda is captured.whole_kda
+    torch.testing.assert_close(
+        captured.whole_kda, torch.tensor([[11, 0, 0, 0], [29, 0, 0, 0], [1, 0, 0, 0]], dtype=torch.int32)
+    )
+
+
 @pytest.mark.parametrize("graph_mode", [False, True])
 @pytest.mark.parametrize("use_pcp", [False, True])
 def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatch, graph_mode, use_pcp):

@@ -60,13 +60,15 @@ workspace, input tensor and metadata tensor. To replay with new values, copy
 inputs and metadata into those tensors in stream order before replay. The
 returned view refers to the same output buffer on every replay.
 
-GLM-5.3-Flash uses WholeKDA on Ascend 950DT for unsharded, uniform
-ReplaySSM verification batches with real request pages. Use eager execution
-or piecewise graph mode to exercise this dispatch. The piecewise path writes
-into the graph-owned output buffer, and quantized checkpoints retain their
-original output projection. Full decode graphs, prefill, ordinary decode,
-and mixed or ragged verification batches use the existing KDA path.
-The 1–16 token window limit above applies to the standalone operator.
+GLM-5.3-Flash uses WholeKDA on Ascend 950DT for unsharded, uniform ReplaySSM
+verification in eager execution, piecewise graph mode, and
+`FULL_DECODE_ONLY` with fixed-length speculative verification. Full decode
+graphs reuse a metadata buffer per captured request count. Capture and
+padded rows use the reserved null page and leave the caches untouched.
+The piecewise path writes into the graph-owned output buffer. Quantized
+output projections, prefill, ordinary decode, and mixed or ragged
+verification batches use their existing paths. The 1–16 token window limit
+above applies to the standalone operator.
 
 ## Validation
 
