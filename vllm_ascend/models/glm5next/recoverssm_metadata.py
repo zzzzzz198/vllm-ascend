@@ -211,3 +211,31 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
 
     def build(self, *args, **kwargs):
         return self._attach_pcp_permutation(super().build(*args, **kwargs))
+
+    def _build_conv_metadata(self, m, metadata, num_decode_draft_tokens_cpu):
+        super()._build_conv_metadata(m, metadata, num_decode_draft_tokens_cpu)
+        count = metadata.num_spec_decodes
+        tokens = self.num_spec + 1
+        if (
+            not count
+            or metadata.num_prefills
+            or metadata.num_decodes
+            or metadata.num_actual_tokens != count * tokens
+            or not bool((m.query_start_loc_cpu[: count + 1].diff() == tokens).all())
+        ):
+            return
+        conv = metadata.spec_decode_metadata.spec_causal_conv1d
+        metadata.whole_kda = torch.stack(
+            (
+                conv.cache_indices[:count],
+                metadata.spec_state_indices_tensor[:count, 0],
+                conv.num_accepted_tokens[:count],
+            )
+        ).to(torch.int32)
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        # Capture requests may share a placeholder page. WholeKDA writes each
+        # supplied page, so use native verification for these dummy requests.
+        metadata.whole_kda = None
+        return metadata

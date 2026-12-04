@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -17,6 +17,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -41,6 +42,7 @@ from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -339,6 +341,7 @@ def _fused_qkv_conv1d(
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
+    _whole_kda_supported = False
     # Ascend RecoverSSM only implements the Triton commit path; the upstream
     # metadata builder reads this attribute when creating the commit context.
     recoverssm_backend = "triton"
@@ -481,6 +484,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Rebuilt by the deferred post-load hook while retaining the address
         # captured by ACL graphs across weight updates.
         self._merged_conv_weight = None
+        self._whole_kda = None
+        self._whole_kda_cache = ()
+        npu = getattr(torch, "npu", None)
+        self._whole_kda_supported = (
+            self.use_recoverssm
+            and num_spec > 0
+            and self.tp_size == 1
+            and self.pcp_size == 1
+            and self.projection_tp is None
+            and self.hidden_size == 4096
+            and self.num_heads == 64
+            and HAS_TILELANG
+            and npu is not None
+            and npu.is_available()
+            and npu.get_device_name(npu.current_device()).startswith("Ascend950DT")
+        )
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
@@ -497,6 +516,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
+                store_raw_gate=self._whole_kda_supported,
             )
 
         self.g_b_proj = column_linear(
@@ -561,6 +581,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        self._whole_kda = None
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -590,9 +611,53 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return output
         return torch.ops.vllm.glm5next_kda_forward(hidden_states, self.prefix)
 
+    def _forward_whole_kda(self, hidden_states, metadata, output_buffer):
+        from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
+
+        if self._whole_kda is None or any(
+            current is not bound for current, bound in zip(self.kv_cache, self._whole_kda_cache)
+        ):
+            fuse_output = isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            try:
+                self._whole_kda = WholeKDA(self, fuse_output=fuse_output)
+            except ValueError as exc:
+                logger.warning_once("WholeKDA cannot bind layer %s: %s", self.prefix, exc)
+                return None
+            self._whole_kda_cache = tuple(self.kv_cache)
+        rows = metadata.shape[1] * (self.num_spec + 1)
+        if self.num_spec + 1 > self._whole_kda.tokens_capacity:
+            return None
+        wait_for_kv_layer_from_connector(self.prefix)
+        result = self._whole_kda(hidden_states[:rows].contiguous(), metadata)
+        if not self._whole_kda.fuse_output:
+            result = self.o_proj(result)[0]
+        maybe_save_kv_layer_to_connector(self.prefix, [])
+        logger.info_once(
+            "WholeKDA active on GLM-5.3-Flash (TileLang output projection: %s).", self._whole_kda.fuse_output
+        )
+        if output_buffer is None and rows == hidden_states.shape[0]:
+            return result
+        if output_buffer is None:
+            output_buffer = torch.empty_like(hidden_states)
+        output_buffer[:rows].copy_(result)
+        output_buffer[rows:].zero_()
+        return output_buffer
+
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
-        attn_metadata_raw = get_forward_context().attn_metadata
+        forward_context = get_forward_context()
+        attn_metadata_raw = forward_context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
+        whole_kda_metadata = getattr(attn_metadata, "whole_kda", None)
+        if (
+            whole_kda_metadata is not None
+            and self._whole_kda_supported
+            and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] >= attn_metadata.num_actual_tokens
+        ):
+            result = self._forward_whole_kda(hidden_states, whole_kda_metadata, output_buffer)
+            if result is not None:
+                return result if output_buffer is None else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
         gather_pcp_tokens = pcp_context is not None and (
             self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
