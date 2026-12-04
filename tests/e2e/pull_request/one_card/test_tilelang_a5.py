@@ -308,13 +308,14 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
         dt_bias=inputs["dt_bias"],
         o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
     )
+    fuse_output = not model_layout or batch != 4
     if model_layout:
         layer.kv_cache = layer.kv_cache[:2]
         layer.recoverssm_records = SimpleNamespace(correction=correction, key_gate=kg)
         layer._merged_conv_weight = native.cw
+    if not fuse_output:
         del layer.o_proj
     metadata = torch.stack((conv_ids, checkpoint_ids, native.accepted))
-    fuse_output = not model_layout or batch != 4
     verify = WholeKDA(layer, vendor_gemm=vendor_gemm, fuse_output=fuse_output)
     workspace = verify.allocate(native.x)
     for scratch in workspace:
