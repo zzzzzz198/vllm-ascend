@@ -500,7 +500,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             and HAS_TILELANG
             and npu is not None
             and npu.is_available()
-            and npu.get_device_name(npu.current_device()).startswith("Ascend950DT")
+            and npu.get_device_name(npu.current_device()).startswith("Ascend950")
         )
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
