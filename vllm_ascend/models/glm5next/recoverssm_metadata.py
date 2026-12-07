@@ -240,7 +240,10 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
                 graph_input.zero_()
             return
         conv = metadata.spec_decode_metadata.spec_causal_conv1d
-        conv_pages = conv.cache_indices[:count].clamp_min(0)
+        conv_pages = conv.cache_indices[:count]
+        if conv_pages.ndim == 2:
+            conv_pages = conv_pages[:, 0]
+        conv_pages = conv_pages.clamp_min(0)
         state_pages = metadata.spec_state_indices_tensor[:count, 0].clamp_min(0)
         # Idle DP ranks can receive dummy requests on the reserved null page.
         # A zero accepted length keeps their WholeKDA cache bindings read-only.

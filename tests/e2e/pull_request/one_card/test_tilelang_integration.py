@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 import torch_npu  # noqa: F401
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher, make_tilelang_warmup_tensor
 from vllm.v1.worker.workspace import WorkspaceManager
 
+from tests.ut.ops.test_tilelang_kda import check_bf16_output, check_errors
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
@@ -228,31 +231,142 @@ def test_custom_op_fake_tensor_and_compile(compilations):
     assert len(compilations) == 1
 
 
-@pytest.mark.parametrize(
-    ("batch", "tokens", "vendor_gemm", "model_layout"),
-    [
-        (batch, tokens, False, False)
-        for batch, tokens in (
-            (1, 1),
-            (2, 1),
-            (4, 5),
-            (4, 6),
-            (5, 2),
-            (7, 6),
-            (10, 6),
-            (2, 9),
-            (10, 9),
-            (8, 10),
-            (1, 16),
-            (10, 16),
+@dataclass(frozen=True)
+class KDAConfig:
+    batch: int = 1
+    tokens: int = 6
+    hidden: int = 4096
+    heads: int = 64
+    dim: int = 128
+    lower_bound: float = -5.0
+    eps: float = 1e-5
+
+
+def make_inputs(c: KDAConfig, device: str = "cpu", seed: int = 7) -> dict[str, torch.Tensor]:
+    torch.manual_seed(seed)
+    b, tokens, h, d, k = c.batch, c.tokens, c.heads, c.dim, c.hidden
+
+    def rand(shape, scale=1.0, dtype=torch.bfloat16):
+        return (torch.randn(shape, device=device) * scale).to(dtype)
+
+    return {
+        "x": rand((b, tokens, k), 0.3),
+        "w_in": rand((3 * h * d + h + 2 * d, k), k**-0.5),
+        "w_f": rand((h * d, d), d**-0.5),
+        "w_g": rand((h * d, d), d**-0.5),
+        "w_o": rand((k, h * d), (h * d) ** -0.5),
+        "conv_w": rand((3, h, d, 4), 0.3),
+        "history": rand((b, 3, h, d, 3), 0.2),
+        "state": rand((b, h, d, d), 0.02, torch.float32),
+        "a_log": rand((h,), 0.2, torch.float32),
+        "dt_bias": rand((h, d), 0.2, torch.float32),
+        "norm_w": rand((d,), 0.2) + 1,
+    }
+
+
+class NativeKDAReference:
+    """Run each native stage independently and retain its output and cache state."""
+
+    def __init__(self, c: KDAConfig, inputs: dict[str, torch.Tensor]):
+        from fla_npu.ops.ascendc import causal_conv1d_update
+
+        from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
+        from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
+        self.c, self.i = c, inputs
+        self.conv, self.verify, self.norm = causal_conv1d_update, kda_recoverssm_verify, rms_norm_gated
+        b, tokens, h, d = c.batch, c.tokens, c.heads, c.dim
+        self.x = inputs["x"].reshape(b * tokens, c.hidden)
+        self.cw = inputs["conv_w"].permute(3, 0, 1, 2).reshape(4, 3 * h * d).contiguous()
+        self.cs = torch.zeros((b + 1, 3 + tokens - 1, 3 * h * d), device="npu", dtype=torch.bfloat16)
+        self.cs[1:, :3] = inputs["history"].permute(0, 4, 1, 2, 3).reshape(b, 3, 3 * h * d)
+        self.cs_base = self.cs.clone()
+        self.state = torch.zeros((b + 1, h, d, d), device="npu", dtype=torch.float32)
+        self.state[1:] = inputs["state"]
+        self.correction = torch.empty((b + 1, h, tokens, d), device="npu", dtype=torch.float32)
+        self.kg = torch.empty((b + 1, h, tokens, 2 * d), device="npu", dtype=torch.bfloat16)
+        self.starts = torch.arange(b + 1, device="npu", dtype=torch.int32) * tokens
+        self.indices = torch.arange(1, b + 1, device="npu", dtype=torch.int32)
+        self.accepted = torch.ones((b,), device="npu", dtype=torch.int32)
+        self.conv_out = torch.empty((b * tokens, 3 * h * d), device="npu", dtype=torch.bfloat16)
+        self.core = torch.empty((1, b * tokens, h, d), device="npu", dtype=torch.bfloat16)
+        self.normalized = torch.empty_like(self.core)
+
+    def reset(self) -> None:
+        self.cs.copy_(self.cs_base)
+
+    def project(self) -> torch.Tensor:
+        return F.linear(self.x, self.i["w_in"])
+
+    def __call__(self) -> torch.Tensor:
+        c, i = self.c, self.i
+        b, tokens, h, d = c.batch, c.tokens, c.heads, c.dim
+        projected = self.project()
+        qkv, beta, fa, ga = projected.split([3 * h * d, h, d, d], -1)
+        gate = F.linear(fa, i["w_f"]).reshape(1, b * tokens, h, d)
+        g2 = F.linear(ga, i["w_g"]).reshape(b * tokens, h, d)
+        convolved = self.conv(
+            qkv,
+            self.cs,
+            self.cw,
+            bias=None,
+            activation="silu",
+            conv_state_indices=self.indices,
+            num_accepted_tokens=self.accepted,
+            query_start_loc=self.starts,
+            null_block_id=0,
+            out=self.conv_out,
         )
-    ]
-    + [(8, 10, True, False), (32, 10, True, False)]
-    + [(batch, 6, False, True) for batch in (1, 4, 10)],
+        q, k, v = [t.reshape(1, b * tokens, h, d) for t in convolved.split(h * d, -1)]
+        core = self.verify(
+            q,
+            k,
+            v,
+            gate,
+            beta.unsqueeze(0),
+            i["a_log"],
+            i["dt_bias"],
+            c.lower_bound,
+            self.state,
+            self.correction,
+            self.kg,
+            self.starts,
+            self.indices,
+            tokens,
+            out=self.core,
+        )
+        norm = self.norm(core, g2, i["norm_w"], None, activation="sigmoid", eps=c.eps, out=self.normalized)
+        output = F.linear(norm.reshape(b * tokens, h * d), i["w_o"])
+        return output
+
+
+def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return ((actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-20)).item()
+
+
+@pytest.mark.parametrize(
+    ("batch", "tokens"),
+    [
+        (1, 1),
+        (2, 1),
+        (2, 5),
+        (3, 2),
+        (4, 4),
+        (4, 5),
+        (4, 6),
+        (5, 2),
+        (7, 6),
+        (10, 6),
+        (2, 9),
+        (10, 9),
+        (8, 10),
+        (32, 10),
+        (1, 16),
+        (10, 16),
+    ],
 )
 @torch.inference_mode()
-def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendor_gemm, model_layout):
-    from tests.kda_verify_utils import KDAConfig, NativeKDAReference, check_errors, make_inputs, relative_error
+def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
     from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
 
     torch.npu.set_device(0)
@@ -263,11 +377,6 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
     native.cs_base[1:, 3:] = torch.randn_like(native.cs_base[1:, 3:]) * 0.25
     native.reset()
     checkpoint = native.state.clone()
-    checkpoint_ids = native.indices
-    if model_layout:
-        # Physical checkpoint IDs can exceed the compact record buffer size.
-        checkpoint_ids = checkpoint_ids + checkpoint.shape[0]
-        checkpoint = torch.cat((torch.zeros_like(checkpoint), checkpoint))
     projection = native.project()
     expected = native()
 
@@ -308,40 +417,33 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
         dt_bias=inputs["dt_bias"],
         o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
     )
-    fuse_output = not model_layout or batch != 4
-    if model_layout:
-        layer.kv_cache = layer.kv_cache[:2]
-        layer.recoverssm_records = SimpleNamespace(correction=correction, key_gate=kg)
-        layer._merged_conv_weight = native.cw
-    if not fuse_output:
-        del layer.o_proj
-    metadata = torch.stack((conv_ids, checkpoint_ids, native.accepted))
-    verify = WholeKDA(layer, vendor_gemm=vendor_gemm, fuse_output=fuse_output)
+    metadata = torch.stack((conv_ids, native.indices, native.accepted))
+    verify = WholeKDA(layer)
     workspace = verify.allocate(native.x)
     for scratch in workspace:
         scratch.fill_(float("nan"))
 
     def check_result(output):
         torch.npu.synchronize()
-        if not fuse_output:
-            output = torch.nn.functional.linear(output, inputs["w_o"])
-        record_slice = slice(0, batch) if model_layout else slice(1, batch + 1)
-        unused_record = batch if model_layout else 0
+        assert output.data_ptr() == workspace[2].data_ptr()
+        check_bf16_output(output, expected)
         check_errors(
             {
                 "in_proj": relative_error(workspace[0][: len(projection)], projection),
                 "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
                 "o_proj": relative_error(output, expected),
                 "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
-                "correction": relative_error(correction[record_slice, :, :tokens], native.correction[:batch]),
-                "kg": relative_error(kg[record_slice, :, :tokens], native.kg[:batch]),
+                # The native reference stores records in request order. WholeKDA
+                # stores the same records on the explicitly supplied checkpoint pages.
+                "correction": relative_error(correction[1:, :, :tokens], native.correction[:batch]),
+                "kg": relative_error(kg[1:, :, :tokens], native.kg[:batch]),
             }
         )
         torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
         assert conv[0].count_nonzero().item() == 0
         if padded_storage is not None and padding is not None:
             assert padded_storage[padding].isnan().all().item()
-        assert correction[unused_record].isnan().all().item() and kg[unused_record].isnan().all().item()
+        assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
         assert correction[:, :, tokens:].isnan().all().item() and kg[:, :, tokens:].isnan().all().item()
 
     check_result(verify(native.x, metadata, workspace))
@@ -349,20 +451,141 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens, vendo
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         output = verify(native.x, metadata, workspace)
-    conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
-    correction.fill_(float("nan"))
-    kg.fill_(float("nan"))
-    for scratch in workspace:
-        scratch.fill_(float("nan"))
-    graph.replay()
-    check_result(output)
 
-    if model_layout:
-        metadata[:, -1].zero_()
+    def check_replay():
+        conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
         correction.fill_(float("nan"))
         kg.fill_(float("nan"))
-        result = verify(native.x, metadata, workspace)
-        assert result[-tokens:].count_nonzero().item() == 0
-        assert conv[0].count_nonzero().item() == 0
-        assert correction[batch - 1].isnan().all().item()
-        assert kg[batch - 1].isnan().all().item()
+        for scratch in workspace:
+            scratch.fill_(float("nan"))
+        graph.replay()
+        check_result(output)
+
+    check_replay()
+    if (batch, tokens) == (4, 5):
+        native.x.mul_(0.5)
+        native.accepted.copy_(native.accepted.remainder(tokens) + 1)
+        metadata[2].copy_(native.accepted)
+        native.reset()
+        projection = native.project()
+        expected = native()
+        check_replay()
+
+
+@pytest.mark.parametrize(
+    ("batch", "tokens", "full_decode"),
+    [(1, 2, False), (3, 2, False), (2, 6, False), (8, 6, False), (10, 8, False), (3, 2, True), (10, 6, True)],
+)
+@torch.inference_mode()
+def test_glm53_flash_whole_kda_serving_layout(monkeypatch, batch, tokens, full_decode):
+    from vllm.config import CUDAGraphMode
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    import vllm_ascend.models.glm5next.kda as model_kda
+    from vllm_ascend.ops.tilelang.megaKda import dispatch as whole_kda_dispatch
+
+    torch.npu.set_device(0)
+    config = KDAConfig(batch=batch, tokens=tokens)
+    inputs = make_inputs(config, device="npu", seed=2026)
+    native = NativeKDAReference(config, inputs)
+    native.accepted.copy_(torch.arange(batch, device="npu") % tokens + 1)
+    expected = native()
+    conv_ids = native.indices.flip((0,))
+    conv = torch.zeros_like(native.cs)
+    conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+    checkpoint = native.state.clone()
+    # Reserve an unused request and token slot to check the commit-cache stride.
+    record_shape = (batch + 1, config.heads, tokens + 1, config.dim)
+    records = SimpleNamespace(
+        correction=native.correction.new_full(record_shape, float("nan")),
+        key_gate=native.kg.new_full((*record_shape[:-1], 2 * config.dim), float("nan")),
+        decay_cache=native.kg.new_full(record_shape, float("nan")),
+        normalized_key_cache=native.kg.new_full(record_shape, float("nan")),
+    )
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "kda"
+    layer._enable_whole_kda = True
+    layer._whole_kda_binding = None
+    layer._merged_conv_weight = native.cw
+    layer._conv_state_dim_first = False
+    layer.num_spec = config.tokens - 1
+    layer.kda_lower_bound = config.lower_bound
+    layer.kv_cache = (conv, checkpoint)
+    layer.recoverssm_records = records
+    layer.A_log, layer.dt_bias = inputs["a_log"], inputs["dt_bias"]
+    layer.o_norm = SimpleNamespace(weight=inputs["norm_w"], eps=config.eps)
+    for name, key in (
+        ("in_proj_qkvbfg_a", "w_in"),
+        ("o_proj", "w_o"),
+        ("f_b_proj", "w_f"),
+        ("g_b_proj", "w_g"),
+    ):
+        setattr(layer, name, SimpleNamespace(weight=inputs[key], quant_method=UnquantizedLinearMethod()))
+    metadata = object.__new__(GDNAttentionMetadata)
+    for name, value in dict(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=config.batch,
+        num_spec_decode_tokens=config.batch * config.tokens,
+        num_actual_tokens=config.batch * config.tokens,
+        spec_state_indices_tensor=native.indices.unsqueeze(1),
+        spec_query_start_loc=native.starts,
+    ).items():
+        setattr(metadata, name, value)
+    metadata.spec_decode_metadata = SimpleNamespace(
+        spec_causal_conv1d=SimpleNamespace(cache_indices=conv_ids, num_accepted_tokens=native.accepted)
+    )
+    context = SimpleNamespace(
+        attn_metadata={layer.prefix: metadata},
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        additional_kwargs={},
+    )
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
+    monkeypatch.setattr(whole_kda_dispatch, "wait_for_kv_layer_from_connector", lambda *_: None)
+    monkeypatch.setattr(whole_kda_dispatch, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    if full_decode:
+        # Capture with all slots on the reserved null page, then replay with a
+        # mix of live and padded slots at the same metadata and input addresses.
+        context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+        metadata.whole_kda_graph = True
+        metadata.whole_kda = torch.zeros((3, batch + 1), device="npu", dtype=torch.int32)
+        graph_input = torch.cat((native.x, native.x.new_zeros((tokens, config.hidden))))
+        graph_output = torch.empty_like(graph_input)
+        torch.testing.assert_close(conv[0], torch.zeros_like(conv[0]))
+        assert layer._forward(graph_input, graph_output) is None
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            layer._forward(graph_input, graph_output)
+        metadata.whole_kda[:, :batch].copy_(torch.stack((conv_ids, native.indices, native.accepted)))
+        graph.replay()
+        output = graph_output[: batch * tokens]
+        torch.testing.assert_close(graph_output[batch * tokens :], torch.zeros_like(graph_output[batch * tokens :]))
+        torch.testing.assert_close(conv[0], torch.zeros_like(conv[0]))
+    else:
+        output = torch.empty_like(expected)
+        assert layer._forward(native.x, output) is None
+    assert layer._whole_kda_binding is not None
+
+    torch.npu.synchronize()
+    check_bf16_output(output, expected)
+    assert relative_error(output, expected) < 0.012
+    assert relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]) < 0.003
+    assert relative_error(records.correction[:batch, :, :tokens], native.correction[:batch]) < 0.003
+    assert relative_error(records.key_gate[:batch, :, :tokens], native.kg[:batch]) < 0.003
+    torch.testing.assert_close(checkpoint, native.state, rtol=0, atol=0)
+    key, raw_gate = records.key_gate[:batch, :, :tokens].float().chunk(2, dim=-1)
+    norm_squared = (key * key).sum(dim=-1, keepdim=True)
+    key = key * torch.rsqrt(torch.where(norm_squared > 0, norm_squared, 1.0))
+    a = inputs["a_log"].exp().view(1, -1, 1, 1)
+    bias = inputs["dt_bias"].view(1, config.heads, 1, config.dim)
+    decay = (config.lower_bound * torch.sigmoid(a * (raw_gate + bias))).exp()
+    torch.testing.assert_close(records.normalized_key_cache[:batch, :, :tokens], key.bfloat16(), rtol=0.01, atol=0.0001)
+    torch.testing.assert_close(records.decay_cache[:batch, :, :tokens], decay.bfloat16(), rtol=0.01, atol=0.0001)
+    for cache in (records.correction, records.key_gate, records.normalized_key_cache, records.decay_cache):
+        assert cache[batch:].isnan().all().item()
+        assert cache[:batch, :, tokens:].isnan().all().item()

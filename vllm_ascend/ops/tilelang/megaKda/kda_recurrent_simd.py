@@ -4,6 +4,8 @@
 
 import tilelang.ascend.language as T
 
+from .kda_recurrent import bind_recurrent
+
 
 def small_batch_program(
     c,
@@ -21,63 +23,31 @@ def small_batch_program(
     direct_history = six_token_shape and c.batch == 1
     single_wave = c.batch == 1
     packed_output_gate = batch_gates
+    records_by_request = getattr(c, "records_by_request", False)
     register_prefix = batch_gates or c.batch != 2
     B, L, H, D = T.dynamic("B"), c.tokens, c.heads, c.dim
     # Both query and key rows are packed into the same Cube operand.
     state_rows = 16 if L <= 8 else 32
-    gate_shape = (B * L, H * D) if batch_gates else (H // 2, 2 * D, D)
     stages = 3 if batch_gates else (6 if single_wave else 4)
     taps = T.Unroll if batch_gates else T.Serial
     PITCH = 3 * H * D + H + 2 * D
 
     # The standalone benchmark reserves row zero. Serving packs several cache fields
     # into a scheduler page and supplies distinct convolution and checkpoint IDs.
-    cs_shape: tuple[object, ...]
-    corr_shape: tuple[object, ...]
-    kg_shape: tuple[object, ...]
-    metadata_shape: tuple[object, ...]
     paged = page_layout is not None
-    compact_records = getattr(c, "compact_records", False)
-    strided_history = paged and strided_history
     if paged:
         conv_stride, conv_row, state_stride, corr_stride, kg_stride, corr_head_stride, kg_head_stride = page_layout
-        if strided_history and conv_row <= 0:
-            raise ValueError("Strided convolution history requires a positive row stride")
-        cs_shape = (T.dynamic("conv_blocks"), conv_row, D) if strided_history else (T.dynamic("conv_rows"), D)
-        state_shape = (T.dynamic("state_rows"), D)
-        corr_shape = (T.dynamic("correction_rows"), D)
-        kg_shape = (T.dynamic("kg_rows"), 2 * D)
-        metadata_shape = (3, B)
     else:
         conv_stride = conv_row = state_stride = corr_stride = kg_stride = 0
         corr_head_stride = kg_head_stride = L
-        cs_shape = (B + 1, L + 2, 3 * H * D)
-        state_shape = ((B + 1) * H * D, D)
-        corr_shape = (B + 1, H, L, D)
-        kg_shape = (B + 1, H, L, 2 * D)
-        metadata_shape = (B,)
 
     def jobs(core):
         if single_wave:
             return T.Unroll(1)
         return T.Pipelined(T.ceildiv(B * (H // 2) - core, 32), num_stages=stages, annotations={"enable_offset": True})
 
-    @T.prim_func
-    def main(
-        P: T.Tensor((B * L, PITCH), "bfloat16"),  # type: ignore[valid-type]
-        WF: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
-        WG: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
-        CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
-        CS: T.Tensor(cs_shape, "bfloat16"),  # type: ignore[valid-type]
-        State: T.Tensor(state_shape, "float32"),  # type: ignore[valid-type]
-        Accepted: T.Tensor(metadata_shape, "int32"),  # type: ignore[valid-type]
-        A: T.Tensor((H,), "float32"),  # type: ignore[valid-type]
-        DT: T.Tensor((H, D), "float32"),  # type: ignore[valid-type]
-        NW: T.Tensor((D,), "bfloat16"),  # type: ignore[valid-type]
-        Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
-        Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
-        KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
-    ):
+    @T.macro
+    def compute(P, WF, WG, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, CommitDecay, CommitKey):
         with T.MixedKernel(32, sids=2) as (bx, sid):
             al1 = T.alloc_l1((16, D), "bfloat16")
             bl1 = T.alloc_l1((16, D), "bfloat16")
@@ -123,6 +93,8 @@ def small_batch_program(
             T.set_hf32_mode(None)
             corr = T.alloc_shared((L, D), "float32")
             kg = T.alloc_shared((L, 2 * D), "bfloat16")
+            if paged and records_by_request:
+                commit_values = T.alloc_shared((2, L, D), "bfloat16")
             of = T.alloc_shared((L, D), "float32")
             core = T.alloc_shared((L, D), "bfloat16")
             y = T.alloc_shared((L, D), "bfloat16")
@@ -170,13 +142,13 @@ def small_batch_program(
                 for q in T.Serial(3):
                     T.copy(P[b * L : (b + 1) * L, (q * H + h) * D : (q * H + h + 1) * D], window[q, 3 : L + 3, :])
                     if strided_history:
-                        accepted = T.max(Accepted[2, b], 1) if compact_records else Accepted[2, b]
-                        offset = Accepted[0, b] * conv_stride + (accepted - 1) * conv_row + q * H + h
+                        offset = Accepted[0, b] * conv_stride + (T.max(Accepted[2, b], 1) - 1) * conv_row + q * H + h
                         T.copy(CS[offset // conv_row : offset // conv_row + 3, offset % conv_row, :], window[q, :3, :])
                     elif paged:
                         for tap in T.Unroll(3):
-                            accepted = T.max(Accepted[2, b], 1) if compact_records else Accepted[2, b]
-                            offset = Accepted[0, b] * conv_stride + (accepted - 1 + tap) * conv_row + q * H + h
+                            # A padded slot reads from the reserved null page with a valid offset.
+                            history = T.max(Accepted[2, b], 1) - 1 + tap
+                            offset = Accepted[0, b] * conv_stride + history * conv_row + q * H + h
                             T.copy(CS[offset, :], window[q, tap, :])
                     elif direct_history:
                         # The accepted prefix selects three consecutive rows from the rollback cache.
@@ -233,7 +205,7 @@ def small_batch_program(
                             conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
                 for q in T.Serial(3):
                     if paged:
-                        if not compact_records or Accepted[2, b] > 0:
+                        if not records_by_request or Accepted[2, b] > 0:
                             if strided_history:
                                 offset = Accepted[0, b] * conv_stride + q * H + h
                                 T.copy(
@@ -528,21 +500,38 @@ def small_batch_program(
                     with T.SimtVF(threads=128):
                         for t, v in T.Parallel(L, D):
                             y[t, v] = yf[t, v]
-                if compact_records and Accepted[2, b] <= 0:
+                if records_by_request and Accepted[2, b] <= 0:
                     with T.SimtVF(threads=128):
                         for t, v in T.Parallel(L, D):
                             y[t, v] = 0
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
-                    if not compact_records or Accepted[2, b] > 0:
-                        # The GLM commit kernel addresses records by batch row.
-                        record = b if compact_records else Accepted[1, b]
+                    if not records_by_request or Accepted[2, b] > 0:
+                        record = b if records_by_request else Accepted[1, b]
                         cr = record * corr_stride + h * corr_head_stride
                         kr = record * kg_stride + h * kg_head_stride
                         T.copy(corr, Correction[cr : cr + L, :])
                         T.copy(kg, KG[kr : kr + L, :])
+                        if records_by_request:
+                            # Reuse the recurrence's FP32 values and round once at the commit-cache boundary.
+                            with T.SimtVF(threads=128):
+                                for t, j in T.Parallel(L, D):
+                                    commit_values[0, t, j] = decay[t, j]
+                                    commit_values[1, t, j] = knq[1, t, j]
+                            T.copy(commit_values[0, :, :], CommitDecay[kr : kr + L, :])
+                            T.copy(commit_values[1, :, :], CommitKey[kr : kr + L, :])
                 else:
                     T.copy(corr, Correction[b + 1, h, :, :])
                     T.copy(kg, KG[b + 1, h, :, :])
 
-    return main
+    return bind_recurrent(
+        compute,
+        B,
+        L,
+        H,
+        D,
+        paged=paged,
+        batch_gates=batch_gates,
+        records_by_request=paged and records_by_request,
+        conv_group=conv_row if strided_history else None,
+    )

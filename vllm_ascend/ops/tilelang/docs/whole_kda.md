@@ -1,15 +1,16 @@
 # WholeKDA verification on Ascend 950
 
-`WholeKDA` verifies a uniform window of 1–16 BF16 tokens per request with three
-ordered launches on the current stream.
+`WholeKDA` verifies a uniform window of 1–16 BF16 tokens per request. TileLang
+compiles and launches each stage on the current NPU stream.
 
 1. The merged Q/K/V and gate-input projection writes the projected activations.
-2. The fused TileLang KDA stage runs the F/G gate projections, four-tap Q/K/V
-   convolution, ReplaySSM recurrence and gated RMSNorm.
-3. The output projection reads the normalized activations.
-
-The fused middle updates convolution history and writes correction and key/gate
-records. The FP32 checkpoint is read-only.
+2. For multiple requests or windows longer than eight tokens, a separate Cube
+   kernel computes the F/G gate projections. For a single request with up to
+   eight tokens, the recurrent kernel computes the gates inline.
+3. The mixed Cube and Vector recurrent kernel runs the four-tap convolution,
+   ReplaySSM recurrence, and gated RMSNorm. It updates convolution history and
+   writes correction and key/gate records. The FP32 checkpoint is read-only.
+4. The output projection reads the normalized activations.
 
 ## Calling the operator
 
@@ -34,25 +35,36 @@ Bind the weights and cache storage before capturing an NPU graph.
 The binding infers `T` from the number of input rows and requests. Each
 request uses the same `T`, and the bound caches must have sufficient capacity.
 Supply valid page IDs and accepted lengths for the available convolution history.
-With four cache tensors, correction and key/gate records are written on the
-checkpoint page. With GLM's separate RecoverSSM record buffers, the middle
-stage writes records by request row because the commit kernel consumes those
-rows in batch order. GLM reserves page zero and uses a zero accepted length
-for dummy rows to keep their cache entries unchanged.
+Correction and key/gate records are written on the checkpoint page.
 
-The projection and recurrent stages specialize for the verification length.
-At small batch sizes, the recurrent stage can compute just the two within-head
-checkpoint products and transfer several convolution-history rows per DMA.
-For 9–11 tokens and 2–10 requests, the SIMD recurrence also groups those
-transfers when the cache has padding between consecutive history rows.
-For 7–10 six-token requests on Atlas 850E, the fused middle distributes the F/G
-gate projections across Cube cores and stages checkpoints in its recurrent loop.
-The standalone input projection uses a schedule tuned for the same shapes.
+## GLM-5.3-Flash serving
 
-## Projection backends and graph replay
+The GLM-5.3-Flash KDA layer uses the verifier on Ascend A5 when
+TileLang and ReplaySSM are enabled. The serving path requires TP=1, PCP=1,
+unquantized BF16 input and gate projections, and compatible BF16 convolution
+and FP32 checkpoint caches. A quantized output projection uses the model's
+existing projection. Eager serving handles pure speculative verification with
+1–10 requests and uniform windows of 2–8 tokens. `FULL_DECODE_ONLY` captures
+uniform configured verification windows with request padding, within the draft
+and record cache capacities. Prefill and mixed batches use native KDA.
 
-TileLang GEMMs are the default for the two standalone projections. Set
-`WholeKDA(layer, vendor_gemm=True)` to use the platform BF16 GEMMs for both.
+Serving selects WholeKDA inside the existing KDA custom op. It writes correction
+and key/gate records in request order. The recurrent kernel also writes the BF16
+normalized keys and decays used by the Ascend 950 ReplaySSM commit. Packed inputs
+are reused across layers for the lifetime of one forward context.
+
+FULL decode replays update a persistent metadata tensor for each captured
+batch size. Padded slots share the read-only null cache page and skip all
+ReplaySSM record writes. Weight refits update the buffers in place so the
+addresses recorded by the graph stay valid.
+
+The endpoint and gate projections use shared TileLang GEMM kernels. The recurrent
+kernel specializes for the verification length and cache strides. The A5
+schedule reuses recurrent weights across requests for batches of 3–5 with
+2 tokens per request and batches of 2–4 with 5 tokens per request.
+
+## Graph replay
+
 `SplitWholeKDA` is an alias for `WholeKDA`.
 
 Compile the chosen verify shape once outside capture. Capture with a fixed
@@ -60,26 +72,23 @@ workspace, input tensor and metadata tensor. To replay with new values, copy
 inputs and metadata into those tensors in stream order before replay. The
 returned view refers to the same output buffer on every replay.
 
-GLM-5.3-Flash uses WholeKDA on Ascend 950DT for unsharded, uniform ReplaySSM
-verification in eager execution, piecewise graph mode, and
-`FULL_DECODE_ONLY` with fixed-length speculative verification. Full decode
-graphs reuse a metadata buffer per captured request count. Capture and
-padded rows use the reserved null page and leave the caches untouched.
-The piecewise path writes into the graph-owned output buffer. Quantized
-output projections, prefill, ordinary decode, and mixed or ragged
-verification batches use their existing paths. The 1–16 token window limit
-above applies to the standalone operator.
+The verifier reuses the ReplaySSM equations from the unfused Ascend KDA
+operator. The reference executes GEMMs, convolution, recurrence and gated
+normalization as separate stages. WholeKDA fuses the middle stages.
 
 ## Validation
 
 ```sh
 pytest -q tests/ut/ops/test_tilelang_kda*.py
+pytest -q tests/ut/models/test_glm5next_kda_dispatch.py -k whole_kda
 pytest -qs tests/e2e/pull_request/one_card/test_tilelang_a5.py -k whole_kda
 ```
 
-The hardware test compares the result, intermediate activations and cache writes
-with an unfused reference. It uses distinct convolution and checkpoint pages
-and checks that unused record slots and the checkpoint are preserved in eager
-execution and NPU graph replay.
-The [PR measurements](https://github.com/vllm-project/vllm-ascend/pull/22370)
-include the input and output projections in the measured single-layer latency.
+The hardware test compares the result, intermediate activations and cache
+writes with the unfused reference. The BF16 output must satisfy the TileLang
+elementwise and maximum absolute error limits. The test uses distinct
+convolution and checkpoint pages and checks unused slots and the FP32
+checkpoint in eager execution and NPU graph replay. One replay case updates
+the input and accepted lengths in place before invoking the same graph again.
+The GLM-5.3-Flash serving test uses synthetic weights through the model's
+verification dispatch and checks request-ordered records and A5 commit inputs.

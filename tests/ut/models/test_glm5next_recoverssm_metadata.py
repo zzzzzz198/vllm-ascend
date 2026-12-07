@@ -45,7 +45,8 @@ def test_whole_kda_metadata_requires_uniform_speculative_requests(
         assert not hasattr(metadata, "whole_kda")
 
 
-def test_whole_kda_full_decode_updates_captured_metadata_in_place(monkeypatch):
+@pytest.mark.parametrize("matrix_pages", [False, True])
+def test_whole_kda_full_decode_updates_captured_metadata_in_place(monkeypatch, matrix_pages):
     builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
     builder.num_spec = 5
     builder._whole_kda_full_decode = True
@@ -53,7 +54,8 @@ def test_whole_kda_full_decode_updates_captured_metadata_in_place(monkeypatch):
     monkeypatch.setattr(AscendKDARecoverSSMMetadataBuilder, "_build_conv_metadata", Mock(return_value=True))
 
     def build(conv_page, checkpoint_page):
-        conv = SimpleNamespace(cache_indices=torch.tensor([conv_page]), num_accepted_tokens=torch.tensor([1]))
+        cache_indices = torch.tensor([[conv_page, 999]] if matrix_pages else [conv_page])
+        conv = SimpleNamespace(cache_indices=cache_indices, num_accepted_tokens=torch.tensor([1]))
         metadata = SimpleNamespace(
             num_spec_decodes=1,
             num_prefills=0,
