@@ -39,6 +39,7 @@ from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang.fused_kda import supports_fused_kda, try_fused_kda
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -547,6 +548,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        self._enable_fused_kda = supports_fused_kda(self, vllm_config)
+        self._fused_kda_binding = None
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -568,6 +571,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        if self._fused_kda_binding is not None:
+            self._fused_kda_binding[3].refresh_weights(self)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -600,7 +605,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return torch.ops.vllm.glm5next_kda_forward(hidden_states, self.prefix)
 
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
-        attn_metadata_raw = get_forward_context().attn_metadata
+        context = get_forward_context()
+        attn_metadata_raw = context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
         gather_pcp_tokens = pcp_context is not None and (
@@ -615,6 +621,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
             hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
+        fused = False
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -656,14 +663,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-        # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
-            qkv_proj_states=qkv,
-            g1=g1,
-            beta=beta,
-            core_attn_out=core_attn_out,
-        )
-        core_attn_out = self.o_norm(core_attn_out, g2)
+            if getattr(self, "_enable_fused_kda", False):
+                fused = try_fused_kda(self, projected, g1, g2, core_attn_out, attn_metadata, context)
+        if not fused:
+            # Keep the layer's dispatch outside piecewise graph compilation.
+            self._forward_core(
+                qkv_proj_states=qkv,
+                g1=g1,
+                beta=beta,
+                core_attn_out=core_attn_out,
+            )
+            core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:

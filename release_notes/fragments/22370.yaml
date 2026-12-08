@@ -1,0 +1,4 @@
+pr: 22370
+entries:
+  - category: feature
+    text: Eligible GLM-5.3-Flash ReplaySSM deployments on Ascend A5 use TileLang fused KDA for ordinary and speculative decode, including FULL_DECODE_ONLY graph replay.
