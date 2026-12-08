@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused TileLang convolution, recurrent verification and gated RMSNorm for GLM KDA."""
 
-from __future__ import annotations
-
 from functools import lru_cache
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -1217,7 +1215,7 @@ def try_fused_kda(
     f_gate: torch.Tensor,
     g_gate: torch.Tensor,
     out: torch.Tensor,
-    metadata: GDNAttentionMetadata | None,
+    metadata: "GDNAttentionMetadata | None",
     context: ForwardContext,
 ) -> bool:
     # The current GLM adapter defers GDN imports to avoid the FLA/KDA import cycle.
@@ -1326,7 +1324,7 @@ def _uniform_kda_inputs(layer, metadata, context, rows):
 
 
 def _get_fused_kda_inputs(
-    context: ForwardContext, metadata: GDNAttentionMetadata, tokens: int, cache_bounds: tuple[int, int, int]
+    context: ForwardContext, metadata: "GDNAttentionMetadata", tokens: int, cache_bounds: tuple[int, int, int]
 ) -> torch.Tensor | None:
     # ForwardContext is recreated for each step, even when metadata buffers are reused.
     cache = context.additional_kwargs.setdefault(_PACKED_INPUTS_KEY, {})
@@ -1337,7 +1335,7 @@ def _get_fused_kda_inputs(
 
 
 def _prepare_fused_kda_inputs(
-    metadata: GDNAttentionMetadata, tokens: int, cache_bounds: tuple[int, int, int]
+    metadata: "GDNAttentionMetadata", tokens: int, cache_bounds: tuple[int, int, int]
 ) -> torch.Tensor | None:
     batch = metadata.num_spec_decodes
     indices = metadata.spec_state_indices_tensor
