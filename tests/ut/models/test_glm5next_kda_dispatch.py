@@ -8,7 +8,201 @@ import pytest
 import torch
 
 import vllm_ascend.models.glm5next.kda as model_kda
+from vllm_ascend.device.hardware import device_type_from_soc_version
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.tilelang import fused_kda
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize(
+    ("soc_version", "has_tilelang", "expected"),
+    [
+        ("Ascend950DT_9581", True, True),
+        ("Ascend950DT_9582", True, True),
+        ("Ascend950PR_9579", True, True),
+        ("Ascend950DT_9582", False, False),
+        ("Ascend910B4", True, False),
+        ("Ascend910_9382", True, False),
+        ("Ascend310P3", True, False),
+    ],
+)
+def test_fused_kda_hardware_eligibility(monkeypatch, soc_version, has_tilelang, expected):
+    profile = get_hardware_profile(device_type_from_soc_version(soc_version))
+    monkeypatch.setattr(fused_kda, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(fused_kda, "HAS_TILELANG", has_tilelang)
+    layer = SimpleNamespace(
+        use_recoverssm=True,
+        tp_size=1,
+        pcp_size=1,
+        projection_tp=None,
+        hidden_size=4096,
+        num_heads=64,
+        head_dim=128,
+        conv_size=4,
+    )
+    assert fused_kda.supports_fused_kda(layer, SimpleNamespace(lora_config=None)) is expected
+
+
+@pytest.mark.parametrize(
+    ("starts", "pages", "checkpoints", "accepted", "eligible"),
+    [
+        ([0, 2, 4], [5, 1], [2, 6], [1, 2], True),
+        ([0, 1, 4], [5, 1], [2, 6], [1, 2], False),
+        ([0, 2, 4, 4], [5, 1], [2, 6], [1, 2], False),
+        ([0, 2, 4], [5, 0], [2, 6], [1, 2], False),
+        ([0, 2, 4], [5, 1], [2, 7], [1, 2], False),
+        ([0, 2, 4], [5, 1], [2, 6], [1, 3], False),
+    ],
+)
+def test_fused_kda_prepares_only_valid_uniform_requests(starts, pages, checkpoints, accepted, eligible):
+    metadata = SimpleNamespace(
+        num_spec_decodes=2,
+        spec_state_indices_tensor=torch.tensor(checkpoints).unsqueeze(1),
+        spec_query_start_loc=torch.tensor(starts),
+        spec_decode_metadata=SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(
+                cache_indices=torch.tensor(pages),
+                num_accepted_tokens=torch.tensor(accepted),
+            )
+        ),
+    )
+    context = SimpleNamespace(additional_kwargs={})
+    packed = fused_kda._get_fused_kda_inputs(context, metadata, 2, (6, 7, 2))
+    if eligible:
+        torch.testing.assert_close(packed, torch.tensor((pages, checkpoints, accepted), dtype=torch.int32))
+    else:
+        assert packed is None
+    assert fused_kda._get_fused_kda_inputs(context, metadata, 2, (6, 7, 2)) is packed
+    # The next forward can reuse the metadata object with different page IDs.
+    metadata.spec_state_indices_tensor.zero_()
+    next_context = SimpleNamespace(additional_kwargs={})
+    assert fused_kda._get_fused_kda_inputs(next_context, metadata, 2, (6, 7, 2)) is None
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+@pytest.mark.parametrize("needs_output_buffer", [False, True])
+def test_fused_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, eligible, needs_output_buffer):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "kda"
+    layer._enable_fused_kda = True
+    layer.projection_tp = None
+    layer.local_num_heads = 2
+    layer.head_dim = 2
+    layer.local_projection_size = 4
+    hidden = torch.arange(8, dtype=torch.float32).view(2, 4)
+    projected = torch.arange(36, dtype=torch.float32).view(2, 18)
+    events = []
+
+    def linear(name, fn):
+        def run(x):
+            events.append(name)
+            return (fn(x),)
+
+        return run
+
+    layer.in_proj_qkvbfg_a = linear("in", lambda x: projected)
+    layer.f_b_proj = linear("f", lambda x: x.repeat(1, 2))
+    layer.g_b_proj = linear("g", lambda x: x.repeat(1, 2))
+    layer.o_proj = linear("out", lambda x: x + 1)
+    layer._forward_core = Mock(side_effect=lambda **kwargs: kwargs["core_attn_out"].fill_(5))
+    layer.o_norm = Mock(side_effect=lambda x, g: x + 2)
+    context = SimpleNamespace(attn_metadata={"kda": None})
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
+
+    def fast(model, merged, f_gate, g_gate, out, metadata, ctx):
+        events.append("core")
+        assert merged is projected and model is layer and ctx is context
+        torch.testing.assert_close(f_gate.reshape(2, 4), projected[:, 14:16].repeat(1, 2))
+        torch.testing.assert_close(g_gate.reshape(2, 4), projected[:, 16:].repeat(1, 2))
+        if eligible:
+            out.fill_(3)
+        return eligible
+
+    monkeypatch.setattr(model_kda, "try_fused_kda", fast)
+    output_buffer = torch.zeros_like(hidden) if needs_output_buffer else None
+    result = layer._forward(hidden, output_buffer)
+    if needs_output_buffer:
+        assert result is None
+    assert events == ["in", "f", "g", "core", "out"]
+    assert layer._forward_core.call_count == layer.o_norm.call_count == int(not eligible)
+    torch.testing.assert_close(
+        output_buffer if needs_output_buffer else result, torch.full_like(hidden, 4 if eligible else 8)
+    )
+
+
+def test_fused_kda_graph_warmup_without_metadata():
+    context = SimpleNamespace(cudagraph_runtime_mode=fused_kda.CUDAGraphMode.FULL)
+    assert fused_kda.try_fused_kda(None, None, None, None, None, None, context) is False
+
+
+@pytest.mark.parametrize("mode", [fused_kda.CUDAGraphMode.NONE, fused_kda.CUDAGraphMode.FULL])
+@pytest.mark.parametrize(("ordinary", "spec"), [(0, 0), (1, 0), (0, 1)])
+def test_prefill_uses_native_kda_with_or_without_decode(monkeypatch, mode, ordinary, spec):
+    monkeypatch.setattr("vllm.v1.attention.backends.gdn_attn.GDNAttentionMetadata", SimpleNamespace)
+    metadata = SimpleNamespace(
+        num_prefills=1, num_decodes=ordinary, num_spec_decodes=spec, fused_kda_sequences=object()
+    )
+    assert not fused_kda.try_fused_kda(
+        None, None, None, None, None, metadata, SimpleNamespace(cudagraph_runtime_mode=mode)
+    )
+
+
+def test_fused_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
+    events = Mock()
+    factory = Mock(return_value=events.verify)
+    factory.supports_tuned_device.return_value = True
+    monkeypatch.setattr(fused_kda, "FusedKDAVerify", factory)
+    monkeypatch.setattr("vllm.v1.attention.backends.gdn_attn.GDNAttentionMetadata", SimpleNamespace)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    monkeypatch.setattr(fused_kda, "wait_for_kv_layer_from_connector", events.wait, raising=False)
+    monkeypatch.setattr(fused_kda, "maybe_save_kv_layer_to_connector", events.save, raising=False)
+
+    records = SimpleNamespace(
+        **{name: torch.empty(1, 1, 2, 1) for name in ("correction", "key_gate", "decay_cache", "normalized_key_cache")}
+    )
+    layer = SimpleNamespace(
+        prefix="kda",
+        _fused_kda_binding=None,
+        _merged_conv_weight=object(),
+        _conv_state_dim_first=False,
+        num_spec=1,
+        recoverssm_records=records,
+        kv_cache=(torch.empty(2, 4, 1), torch.empty(2, 1)),
+    )
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        num_decodes=0,
+        num_spec_decodes=1,
+        num_actual_tokens=2,
+        spec_state_indices_tensor=torch.tensor([[1]]),
+        spec_query_start_loc=torch.tensor([0, 2]),
+        spec_decode_metadata=SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(
+                cache_indices=torch.tensor([1]),
+                num_accepted_tokens=torch.tensor([1]),
+            )
+        ),
+    )
+    device = SimpleNamespace(type="npu")
+
+    def activation(shape):
+        tensor = Mock(device=device, dtype=torch.bfloat16, shape=shape)
+        tensor.is_contiguous.return_value = True
+        return tensor
+
+    projected = activation((2, 24896))
+    f_gate = activation((1, 2, 64, 128))
+    g_gate = activation((2, 64, 128))
+    out = activation((1, 2, 64, 128))
+    conv, state = layer.kv_cache
+    layer.kv_cache = Mock(device=device, size=conv.size), state
+    context = SimpleNamespace(cudagraph_runtime_mode=fused_kda.CUDAGraphMode.NONE, additional_kwargs={})
+    for _ in range(2):
+        assert fused_kda.try_fused_kda(layer, projected, f_gate, g_gate, out, metadata, context)
+    factory.assert_called_once_with(layer, records_by_request=True)
+    assert [event[0] for event in events.mock_calls] == ["wait", "verify", "save"] * 2
+    assert events.verify.call_args_list[0].args[3] is events.verify.call_args_list[1].args[3]
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
@@ -331,6 +525,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     )
     layer._conv_state_dim_first = dim_first
     layer._merged_conv_weight = None
+    layer._fused_kda_binding = None
     # Checkpoints retain FP32 convolution weights; AscendC needs the activation
     # dtype and [width, q|k|v] ordering in the cached packed weight.
     layer.conv1d = SimpleNamespace(
@@ -651,3 +846,99 @@ def test_plain_decode_writes_padded_destination_directly(monkeypatch, empty):
     assert calls == [True]
     torch.testing.assert_close(target[0, :3, 0], qkv[:3, :128] * 2)
     assert torch.count_nonzero(target[:, 3:]) == 0
+
+
+@pytest.mark.parametrize(
+    "mode", [fused_kda.CUDAGraphMode.NONE, fused_kda.CUDAGraphMode.PIECEWISE, fused_kda.CUDAGraphMode.FULL_DECODE_ONLY]
+)
+@pytest.mark.parametrize("eligible", [False, True])
+def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, mode, eligible):
+    from vllm_ascend.models.glm5next import recoverssm_metadata as builders
+
+    base = builders.AscendKDARecoverSSMMetadataBuilder
+
+    def init(parent, *args):
+        parent.decode_cudagraph_max_bs = 4
+
+    monkeypatch.setattr(base, "__init__", init)
+    layer = SimpleNamespace(
+        _enable_fused_kda=eligible, _merged_conv_weight=object(), _fused_kda_binding=None, kv_cache=(object(), object())
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pcp_shard_decode_requests=False),
+        compilation_config=SimpleNamespace(static_forward_context={"kda": layer}, cudagraph_mode=mode),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+    )
+    builder = builders.Glm5NextRecoverSSMMetadataBuilder(None, ["kda"], config, torch.device("cpu"))
+    verify = Mock()
+
+    def bind(layer):
+        if layer._fused_kda_binding is None:
+            layer._fused_kda_binding = (object(), object(), object(), verify)
+        return verify
+
+    monkeypatch.setattr(builders, "bind_fused_kda", bind)
+    metadata = SimpleNamespace(
+        num_prefills=1,
+        num_prefill_tokens=4,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        has_initial_state=torch.tensor([False]),
+        non_spec_state_indices_tensor=torch.tensor([5]),
+        non_spec_prefill_metadata=SimpleNamespace(
+            causal_conv1d=SimpleNamespace(cache_indices=torch.tensor([3]), query_start_loc=torch.tensor([0, 4]))
+        ),
+    )
+    monkeypatch.setattr(base, "build", lambda *args, **kwargs: metadata)
+    assert getattr(builder.build(0, None), "fused_kda_sequences", None) is None
+    assert layer._fused_kda_binding is None
+    metadata.num_prefills = metadata.num_prefill_tokens = 0
+    metadata.num_decodes = metadata.num_decode_tokens = 1
+    metadata.has_initial_state = torch.tensor([True])
+    metadata.non_spec_decode_metadata = SimpleNamespace(
+        causal_conv1d=SimpleNamespace(cache_indices=torch.tensor([3]), query_start_loc=None)
+    )
+    if not eligible:
+        assert builder._sequence_table is None
+        assert getattr(builder.build(0, None), "fused_kda_sequences", None) is None
+        assert layer._fused_kda_binding is None
+        return
+    first = builder.build(0, None).fused_kda_sequences
+    assert first[1, :7].tolist() == [0, 1, 3, 5, 1, 1, -1]
+    metadata.non_spec_state_indices_tensor[0] = 7
+    assert builder.build(0, None).fused_kda_sequences is first
+    assert first[0, :2].tolist() == [1, 1] and first[1, 3].item() == 7
+    assert verify.sequence_kernel.call_count == int(mode != fused_kda.CUDAGraphMode.NONE)
+
+
+def test_fused_kda_capture_prepares_only_bound_layers(monkeypatch):
+    from vllm_ascend.models.glm5next import recoverssm_metadata as builders
+
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=11, num_decodes=0)
+    monkeypatch.setattr(builders.AscendKDARecoverSSMMetadataBuilder, "build_for_cudagraph_capture", lambda *_: metadata)
+    builder = object.__new__(builders.Glm5NextRecoverSSMMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=5))
+    builder._sequence_table = torch.empty((12, 8), dtype=torch.int32)
+    verify = Mock()
+    builder._fused_layers = [
+        SimpleNamespace(_enable_fused_kda=False, _fused_kda_binding=None),
+        SimpleNamespace(_enable_fused_kda=True, _fused_kda_binding=None),
+        SimpleNamespace(_enable_fused_kda=True, _fused_kda_binding=(None, None, None, verify)),
+    ]
+    common = SimpleNamespace(num_reqs=11, num_actual_tokens=66)
+    assert builder.build_for_cudagraph_capture(common) is metadata
+    assert metadata.fused_kda_graph_shape == (11, 6)
+    verify.prepare_uniform_graph.assert_called_once_with(11, 6)
+
+
+def test_fused_kda_full_graph_capability():
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
+
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cache = SimpleNamespace(dtypes=(torch.bfloat16, torch.float32))
+    support = Glm5NextRecoverSSMMetadataBuilder.get_cudagraph_support(config, cache)
+    assert support == AttentionCGSupport.UNIFORM_BATCH

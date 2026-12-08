@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
+from vllm.config import CUDAGraphMode
 
+from vllm_ascend.ops.tilelang.fused_kda import bind_fused_kda, stage_kda_sequences
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -208,6 +210,47 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        self._sequence_table = None
+        layers = vllm_config.compilation_config.static_forward_context
+        self._fused_layers = [
+            layers[name] for name in layer_names if getattr(layers.get(name), "_enable_fused_kda", False)
+        ]
+        if self._fused_layers:
+            self._prepare_graph_kernels = vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            self._sequence_table = torch.empty(
+                (vllm_config.scheduler_config.max_num_seqs + 1, 8), dtype=torch.int32, device=device
+            )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        if metadata.num_prefills or self._sequence_table is None:
+            return metadata
+        if not metadata.num_spec_decodes or metadata.num_decodes:
+            return metadata
+        spec = self.vllm_config.speculative_config
+        if spec is None or getattr(spec, "enable_adaptive_verification", False):
+            return metadata
+        batch = common_attn_metadata.num_reqs
+        if batch and batch < self._sequence_table.shape[0]:
+            tokens, remainder = divmod(common_attn_metadata.num_actual_tokens, batch)
+            if not remainder and tokens == 1 + spec.num_speculative_tokens:
+                # MRV2 capture can omit ForwardContext.batch_descriptor.
+                metadata.fused_kda_graph_shape = (batch, tokens)
+                for layer in self._fused_layers:
+                    if layer._enable_fused_kda and layer._fused_kda_binding is not None:
+                        layer._fused_kda_binding[3].prepare_uniform_graph(batch, tokens)
+        return metadata
 
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
+        if self._sequence_table is not None:
+            if self._prepare_graph_kernels and not metadata.num_prefills:
+                for layer in self._fused_layers:
+                    if not layer._enable_fused_kda or layer._merged_conv_weight is None or len(layer.kv_cache) != 2:
+                        continue
+                    previous = layer._fused_kda_binding
+                    verify = bind_fused_kda(layer)
+                    if verify is not None and previous is not layer._fused_kda_binding:
+                        verify.sequence_kernel()
+            stage_kda_sequences(self._sequence_table, metadata)
+        return metadata
