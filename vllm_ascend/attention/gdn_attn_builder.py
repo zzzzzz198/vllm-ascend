@@ -15,6 +15,7 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -145,6 +146,16 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+
+    @cached_property
+    def prepared_kda_chunk32(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not self.chunk_indices_chunk32_host:
+            return None
+        cu_seqlens = self.cu_seqlens_host if self.cu_seqlens_kern is None else self.cu_seqlens_kern
+        return (
+            torch.tensor(cu_seqlens, device="cpu", dtype=torch.int64),
+            torch.tensor(self.chunk_indices_chunk32_host, device="cpu", dtype=torch.int64),
+        )
 
 
 @dataclass

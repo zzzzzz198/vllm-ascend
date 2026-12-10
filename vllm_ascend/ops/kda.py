@@ -10,8 +10,9 @@ import torch
 # https://github.com/flashserve/flash-linear-attention-npu
 from fla_npu.ops.ascendc import chunk_kda_fwd, recurrent_kda
 
+from vllm_ascend.ops.kda_chunk32 import KDA_FUSED_CHUNK_SIZE, KDA_FUSED_HEAD_DIM, try_prepared_chunk32
+
 KDA_CHUNK_SIZE = 64
-KDA_FUSED_CHUNK_SIZE = 32
 
 
 def run_recurrent_kda(
@@ -74,27 +75,47 @@ def run_chunk_kda(
     use_qk_l2norm_in_kernel: bool = False,
     chunk_size: int = KDA_CHUNK_SIZE,
     beta_is_preprocessed: bool = True,
+    state_v_first: bool = True,
+    prepared_chunk32: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return chunk prefill output plus the final VK state."""
-    # FLA's import-time capability queries can create an unwanted NPU context
-    # during operator discovery, before the worker selects its device.
-    # TODO: Restore the top-level import once supported vLLM FLA or Triton
-    # Ascend versions make these queries safe before device selection.
-    from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-
+    """Return chunk prefill output and final state in the input layout."""
     if use_qk_l2norm_in_kernel:
         q = q.contiguous()
         k = k.contiguous()
     else:
+        # FLA can query device capabilities while loading this module.
+        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+
         q = l2norm_fwd(q.contiguous())
         k = l2norm_fwd(k.contiguous())
+
+    v = v.contiguous()
+    raw_gate = raw_gate.contiguous()
+    beta = beta.contiguous()
+    a_log = a_log.reshape(-1).contiguous()
+    dt_bias = dt_bias.contiguous()
+    if (
+        prepared_chunk32 is not None
+        and chunk_size == KDA_FUSED_CHUNK_SIZE
+        and not state_v_first
+        and lower_bound is not None
+        and use_qk_l2norm_in_kernel
+        and not beta_is_preprocessed
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.shape[-1] == k.shape[-1] == v.shape[-1] == KDA_FUSED_HEAD_DIM
+    ):
+        result = try_prepared_chunk32(
+            q, k, v, raw_gate, beta, initial_state, prepared_chunk32, a_log, dt_bias, lower_bound
+        )
+        if result is not None:
+            return result
 
     output, final_state, *_ = chunk_kda_fwd(
         q,
         k,
-        v.contiguous(),
-        raw_gate.contiguous(),
-        beta.contiguous(),
+        v,
+        raw_gate,
+        beta,
         q.shape[-1] ** -0.5,
         chunk_size,
         layout="BSND",
@@ -109,10 +130,10 @@ def run_chunk_kda(
         use_beta_sigmoid_in_kernel=not beta_is_preprocessed,
         allow_neg_eigval=False,
         use_exp2=True,
-        A_log=a_log.reshape(-1).contiguous(),
-        dt_bias=dt_bias.contiguous(),
+        A_log=a_log,
+        dt_bias=dt_bias,
         disable_recompute=False,
         return_intermediate_states=False,
-        state_v_first=True,
+        state_v_first=state_v_first,
     )
     return output, final_state

@@ -98,7 +98,7 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
         cu_seqlens_kern=None,
         chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
-        chunk_indices_chunk32_host=(0, 0) if compact else (0, 0, 1, 0),
+        prepared_kda_chunk32=(torch.tensor([0, 3]), torch.tensor([0, 0])),
     )
     profile = MagicMock()
     profile.supports.return_value = chunk32
@@ -106,9 +106,10 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
 
     def chunk(q_arg, k_arg, v, g, beta, scale, chunk_size, **kwargs):
         assert chunk_size == (32 if chunk32 else 64)
-        assert kwargs["state_v_first"] and kwargs["use_gate_in_kernel"] and kwargs["safe_gate"]
+        assert kwargs["state_v_first"] is not chunk32
+        assert kwargs["use_gate_in_kernel"] and kwargs["safe_gate"]
         assert kwargs["cu_seqlens"] is metadata.cu_seqlens_host
-        expected_indices = metadata.chunk_indices_chunk32_host if chunk32 else metadata.chunk_indices_chunk64_host
+        expected_indices = None if chunk32 else metadata.chunk_indices_chunk64_host
         assert kwargs["chunk_indices"] is expected_indices
         assert kwargs["initial_state"].dtype == torch.float32
         assert kwargs["use_qk_l2norm_in_kernel"] is True
@@ -116,13 +117,17 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         assert kwargs["allow_neg_eigval"] is False
         assert kwargs["use_exp2"] is True
         assert l2norm.call_count == 0
-        torch.testing.assert_close(kwargs["initial_state"][0], saved[3].float())
+        expected_state = saved[3].float()
+        if chunk32:
+            expected_state = expected_state.transpose(-1, -2)
+        torch.testing.assert_close(kwargs["initial_state"][0], expected_state)
         if not compact:
             assert torch.count_nonzero(kwargs["initial_state"][1]) == 0
         expected_beta = raw_beta if chunk32 else raw_beta.float().sigmoid()
         torch.testing.assert_close(beta, expected_beta)
         assert beta.dtype == expected_beta.dtype
-        return v, torch.full_like(kwargs["initial_state"], 17)
+        written = torch.arange(128).float().expand_as(kwargs["initial_state"]).contiguous()
+        return v, written
 
     monkeypatch.setattr(kda_ops, "chunk_kda_fwd", chunk)
     l2norm = MagicMock(side_effect=lambda x: x)
@@ -135,10 +140,13 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         assert call.args[0].is_contiguous()
         torch.testing.assert_close(call.args[0], q)
     torch.testing.assert_close(out, q)
-    assert (state[3] == 17).all()
+    expected = torch.arange(128, dtype=state_dtype).expand_as(state[3])
+    if chunk32:
+        expected = expected.transpose(-1, -2)
+    torch.testing.assert_close(state[3], expected)
     torch.testing.assert_close(state[0], saved[0])
     torch.testing.assert_close(state[2], saved[2])
     if compact:
         torch.testing.assert_close(state[1], saved[1])
     else:
-        assert (state[1] == 17).all()
+        torch.testing.assert_close(state[1], expected)

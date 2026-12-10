@@ -95,8 +95,15 @@ def test_fla_kernel_contract_isolated_by_device_and_chunk_size(
     if chunk32_enabled:
         assert kwargs["chunk_indices"] is metadata.chunk_indices_chunk32_host
         assert kwargs["chunk_indices"] == (0, 0, 0, 1, 1, 0, 1, 1, 1, 2)
+        prepared = metadata.prepared_kda_chunk32
+        assert prepared is metadata.prepared_kda_chunk32
+        assert prepared is not None
+        for tensor, values in zip(prepared, (kwargs["cu_seqlens"], kwargs["chunk_indices"])):
+            assert tensor.dtype == torch.int64 and tensor.device.type == "cpu"
+            assert tensor.is_contiguous() and tuple(tensor.tolist()) == values
     else:
         assert metadata.chunk_indices_chunk32_host is None
+        assert metadata.prepared_kda_chunk32 is None
         assert kwargs["chunk_indices"] is metadata.chunk_indices_chunk64_host
     torch.testing.assert_close(args[4], beta)
     expected_kernel_state = original_state[[1, 3]]
