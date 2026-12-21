@@ -23,6 +23,15 @@ for the operator document. When adding or moving a module, update this
 inventory, production imports, warmup registrations, tests and mock targets,
 and documentation examples and links together.
 
+## GLM-5.3-Flash megaMHC
+
+[megaMHC](docs/mega_mhc.md) is opt-in. The [package](mega_mhc/) contains
+the wrapper and weight packing in `__init__.py`, dispatch in `schedule.py`,
+row kernels in `projection.py` and `epilogue.py`, and shared macros in
+`common.py`. The wave implementations are `single.py`, `paired.py`,
+`double.py`, `bands.py`, `balanced.py`, `edge.py`, `repeated.py`,
+`dynamic.py` and `planes.py`.
+
 ## GDN RecoverSSM adapter
 
 The adapter exposes the same Verify and Commit entry points for Triton and

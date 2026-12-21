@@ -79,6 +79,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
@@ -585,6 +586,28 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_eps: float = 0.0,
         norm_linear: MergedColumnParallelLinear | None = None,
     ):
+        if norm_linear is None and norm_weight is not None and hasattr(self, "_mhc_attn_weight"):
+            from vllm_ascend.ops.tilelang.mega_mhc import mega_mhc
+
+            if hc_fn is self.hc_attn_fn:
+                weights = self._mhc_attn_weight, self._mhc_attn_packed, self._mhc_attn_gamma
+            else:
+                weights = self._mhc_ffn_weight, self._mhc_ffn_packed, self._mhc_ffn_gamma
+            return mega_mhc(
+                x,
+                residual,
+                post,
+                comb,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                *weights,
+                norm_eps,
+                self.rms_norm_eps,
+                self.hc_eps,
+            )
+
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
             residual,
@@ -663,6 +686,23 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        self._tilelang_mhc = False
+        if config.mhc and get_ascend_config().ascend_fusion_config.enable_tilelang_mega_mhc:
+            from vllm_ascend.device.device_config import is_950
+            from vllm_ascend.ops.tilelang import HAS_TILELANG
+
+            if (
+                HAS_TILELANG
+                and is_950()
+                and config.hidden_size == 4096
+                and config.hc_mult == 4
+                and config.hc_sinkhorn_iters == 20
+                and vllm_config.model_config.dtype == torch.bfloat16
+                and vllm_config.lora_config is None
+            ):
+                from vllm_ascend.ops.tilelang.mega_mhc import initialize
+
+                self._tilelang_mhc = initialize(vllm_config)
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -955,6 +995,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     weight_loader = getattr(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight, **kwargs)
             loaded_params.add(name)
+        if getattr(self, "_tilelang_mhc", False):
+            from vllm_ascend.ops.tilelang.mega_mhc import refresh_weights
+
+            for layer in self._active_layers:
+                refresh_weights(layer)
         return loaded_params
 
 

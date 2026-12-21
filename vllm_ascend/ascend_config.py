@@ -228,6 +228,7 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    enable_tilelang_mega_mhc: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
