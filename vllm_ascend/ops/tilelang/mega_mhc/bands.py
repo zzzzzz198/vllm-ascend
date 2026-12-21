@@ -3,6 +3,8 @@
 import tilelang.ascend.language as T
 
 from .common import GEMM_K, buffered_even, buffered_odd, flush, preload_post_row
+from .double import issue_gemm as issue_short
+from .double import stage_a_b as stage_short
 from .projection import HC_MULT, HIDDEN_SIZE, PROJECTION_COLS, PROJECTION_ROWS, REDUCTION_SIZE
 
 TILE = GEMM_K // HC_MULT
@@ -70,75 +72,8 @@ def project(aiv_rows, row_start, new_residual, fn, wave, parts, a0, b0, a1, b1, 
         T.dual_copy(accum[part, :block_rows, :PROJECTION_COLS], parts[wave * 2 + part, :aiv_rows, :PROJECTION_COLS])
 
 
-def cann_wave_program(tokens, m0, m1, band, sinkhorn_iters: int):
-    padded_rows = (tokens + m0 + m1 - 1) // (m0 + m1) * (m0 + m1)
-    if not (
-        16 < m0 <= m1 <= 32
-        and m0 % 4 == 0
-        and m1 - m0 in (0, 4)
-        and tokens >= 2
-        and tokens % 4 == 0
-        and band > 0
-        and padded_rows % ((m0 + m1) * band) == 0
-    ):
-        raise ValueError("Expected aligned pairs and uniform physical pitch")
-    if not 0 < padded_rows - tokens <= band * m1 - 4:
-        raise ValueError("Tail must lie within the last band's second wave")
-    r0 = m0 // 2
-    r1 = m1 // 2
-    aiv_rows = max(r0, r1)
-
-    post_row, even_row, odd_row = preload_post_row, buffered_even, buffered_odd
-
-    @T.macro
-    def emit_post_wave(
-        first_row,
-        aiv_rows,
-        wave,
-        x,
-        residual,
-        post_mix,
-        comb_res_mix,
-        new_residual,
-        x_tile,
-        residual_tile,
-        x_odd,
-        residual_odd,
-        out_even,
-        out_odd,
-        post,
-        comb,
-        rms_history,
-    ):
-        if wave == 0:
-            T.copy(x[first_row, :], x_tile[0, :])
-            T.copy(residual[first_row, :, :], residual_tile[0, :, :])
-            T.copy(post_mix[first_row : first_row + aiv_rows, :], post[:aiv_rows, :])
-            T.copy(comb_res_mix[first_row : first_row + aiv_rows, :, :], comb[:aiv_rows, :, :])
-        else:
-            src0 = T.min(first_row, tokens - 2)
-            T.copy(x[src0, :], x_tile[0, :])
-            T.copy(residual[src0, :, :], residual_tile[0, :, :])
-            for u in T.Serial(aiv_rows // 2):
-                start = T.min(first_row + u * 2, tokens - 2)
-                T.copy(post_mix[start : start + 2, :], post[u * 2 : u * 2 + 2, :])
-                T.copy(comb_res_mix[start : start + 2, :, :], comb[u * 2 : u * 2 + 2, :, :])
-        # Keep the slots distinct so the next DMA has no dependency on
-        # the current vector computation. Only the final even prefetch is masked.
-        for pair in T.Serial(aiv_rows // 2):
-            local_row = pair * 2
-            row = first_row + local_row
-            T.copy(x[T.min(row, tokens - 2) + 1, :], x_odd[0, :])
-            T.copy(residual[T.min(row, tokens - 2) + 1, :, :], residual_odd[0, :, :])
-            post_row(x_tile, residual_tile, out_even, post, comb, rms_history, wave, local_row)
-            T.copy(out_even[0, :, :], new_residual[row, :, :], l2_cache_ctrl="NORMAL_LV")
-            local_row = pair * 2 + 1
-            row = first_row + local_row
-            if pair + 1 < aiv_rows // 2:
-                T.copy(x[T.min(row + 1, tokens - 2), :], x_tile[0, :])
-                T.copy(residual[T.min(row + 1, tokens - 2), :, :], residual_tile[0, :, :])
-            post_row(x_odd, residual_odd, out_odd, post, comb, rms_history, wave, local_row)
-            T.copy(out_odd[0, :, :], new_residual[row, :, :], l2_cache_ctrl="NORMAL_LV")
+def make_epilogue(odd_row=buffered_odd, staged=False):
+    """The balanced schedule reuses the first half of the staging buffer for gamma."""
 
     @T.macro
     def emit_epilogue_wave(
@@ -192,21 +127,210 @@ def cann_wave_program(tokens, m0, m1, band, sinkhorn_iters: int):
         # The selected residual buffers have one slot each.
         # Finish the last two Post rows directly from the two live slots.
         # Refilling the even slot overlaps processing the last odd row.
-        even_row(x2, h_in, gamma, pre, rms_norm_eps, aiv_rows - 2, even_state, work0, work1)
+        buffered_even(x2, h_in, gamma, pre, rms_norm_eps, aiv_rows - 2, even_state, work0, work1)
         T.copy(new_residual[first_row, :, :], x2[0, :, :])
         odd_row(residual_odd, h_in, gamma, pre, rms_norm_eps, aiv_rows - 1, even_state, work0, work1)
-        T.copy(h_in, y[first_row + aiv_rows - 2 : first_row + aiv_rows, :])
+        T.copy(h_in[2:, :] if staged else h_in, y[first_row + aiv_rows - 2 : first_row + aiv_rows, :])
         for pair in T.Serial(aiv_rows // 2 - 1):
             local_row = pair * 2
             row = first_row + local_row
             T.copy(new_residual[row + 1, :, :], residual_odd[0, :, :])
-            even_row(x2, h_in, gamma, pre, rms_norm_eps, local_row, even_state, work0, work1)
+            buffered_even(x2, h_in, gamma, pre, rms_norm_eps, local_row, even_state, work0, work1)
             local_row = pair * 2 + 1
             row = first_row + local_row
             if pair + 1 < aiv_rows // 2 - 1:
                 T.copy(new_residual[row + 1, :, :], x2[0, :, :])
             odd_row(residual_odd, h_in, gamma, pre, rms_norm_eps, local_row, even_state, work0, work1)
-            T.copy(h_in, y[row - 1 : row + 1, :])
+            T.copy(h_in[2:, :] if staged else h_in, y[row - 1 : row + 1, :])
+
+    return emit_epilogue_wave
+
+
+emit_epilogue_wave = make_epilogue()
+
+
+# Short waves keep three weight slices resident and split the K loop
+# into prologue, steady state and tail. Larger waves fit two slices.
+@T.macro
+def project_short(aiv_rows, row_start, new_residual, fn, wave, parts, a0, b0, a1, b1, accum, pinned, c0, c1):
+    block_rows = 2 * aiv_rows
+    stage_short(0, block_rows, row_start, new_residual, fn, a0, b0, c0, wave)
+    for pair0 in T.Serial(2):
+        issue_short((pair0 + 0) * 2, a0, c0, b0, accum, pinned, wave)
+        stage_short((pair0 + 0) * 2 + 1, block_rows, row_start, new_residual, fn, a1, b1, c1, wave)
+        issue_short((pair0 + 0) * 2 + 1, a1, c1, b1, accum, pinned, wave)
+        if (pair0 + 0) + 1 < HALF:
+            stage_short((pair0 + 0) * 2 + 2, block_rows, row_start, new_residual, fn, a0, b0, c0, wave)
+    for pair2 in T.Serial(5):
+        issue_short((pair2 + 2) * 2, a0, c0, b0, accum, pinned, wave)
+        stage_short((pair2 + 2) * 2 + 1, block_rows, row_start, new_residual, fn, a1, b1, c1, wave)
+        issue_short((pair2 + 2) * 2 + 1, a1, c1, b1, accum, pinned, wave)
+        if (pair2 + 2) + 1 < HALF:
+            stage_short((pair2 + 2) * 2 + 2, block_rows, row_start, new_residual, fn, a0, b0, c0, wave)
+    for pair7 in T.Serial(1):
+        issue_short((pair7 + 7) * 2, a0, c0, b0, accum, pinned, wave)
+        stage_short((pair7 + 7) * 2 + 1, block_rows, row_start, new_residual, fn, a1, b1, c1, wave)
+        issue_short((pair7 + 7) * 2 + 1, a1, c1, b1, accum, pinned, wave)
+        if (pair7 + 7) + 1 < HALF:
+            stage_short((pair7 + 7) * 2 + 2, block_rows, row_start, new_residual, fn, a0, b0, c0, wave)
+    # The physical pitch stays at 16 rows in both waves.
+    for part in T.Unroll(2):
+        T.dual_copy(accum[part, :block_rows, :PROJECTION_COLS], parts[wave * 2 + part, :aiv_rows, :PROJECTION_COLS])
+
+
+@T.macro
+def post_full(
+    first_row,
+    aiv_rows,
+    wave,
+    x,
+    residual,
+    post_mix,
+    comb_res_mix,
+    new_residual,
+    x_tile,
+    residual_tile,
+    x_odd,
+    residual_odd,
+    out_even,
+    out_odd,
+    post,
+    comb,
+    rms_history,
+):
+    T.copy(x[first_row, :], x_tile[0, :])
+    T.copy(residual[first_row, :, :], residual_tile[0, :, :])
+    T.copy(post_mix[first_row : first_row + aiv_rows, :], post[:aiv_rows, :])
+    T.copy(comb_res_mix[first_row : first_row + aiv_rows, :, :], comb[:aiv_rows, :, :])
+    # Keep the slots distinct so the next DMA has no dependency on
+    # the current vector computation. Only the final even prefetch is masked.
+    for pair in T.Serial(aiv_rows // 2):
+        local_row = pair * 2
+        row = first_row + local_row
+        T.copy(x[row + 1, :], x_odd[0, :])
+        T.copy(residual[row + 1, :, :], residual_odd[0, :, :])
+        preload_post_row(x_tile, residual_tile, out_even, post, comb, rms_history, wave, local_row)
+        T.copy(out_even[0, :, :], new_residual[row, :, :], l2_cache_ctrl="NORMAL_LV")
+        local_row = pair * 2 + 1
+        row = first_row + local_row
+        if pair + 1 < aiv_rows // 2:
+            T.copy(x[row + 1, :], x_tile[0, :])
+            T.copy(residual[row + 1, :, :], residual_tile[0, :, :])
+        preload_post_row(x_odd, residual_odd, out_odd, post, comb, rms_history, wave, local_row)
+        T.copy(out_odd[0, :, :], new_residual[row, :, :], l2_cache_ctrl="NORMAL_LV")
+
+
+def band_program(kind, tokens, m0, m1, band, sinkhorn_iters):
+    """Specialize the input boundary and L1 residency before tracing the mixed kernel."""
+    short = kind == "paired"
+    capacity = 16 if short else 32
+    pinned_count = 3 if short else 2
+    next_weight = 6 if short else 4
+    project_wave = project_short if short else project
+    pitch = m0 + m1
+    padded_rows = (tokens + pitch - 1) // pitch * pitch
+    if not (0 < m0 <= m1 <= capacity and tokens % 4 == 0 and padded_rows % (pitch * band) == 0):
+        raise ValueError("Invalid two-wave pitch")
+    if kind == "edge" and padded_rows - tokens != m1 // 2:
+        raise ValueError("Edge schedules require one missing vector group")
+    if kind == "repeated" and padded_rows != tokens:
+        raise ValueError("Repeated schedules require full waves")
+    r0, r1 = m0 // 2, m1 // 2
+    aiv_rows = max(r0, r1)
+
+    @T.macro
+    def post_tail(
+        first_row,
+        aiv_rows,
+        wave,
+        x,
+        residual,
+        post_mix,
+        comb_res_mix,
+        new_residual,
+        x_tile,
+        residual_tile,
+        x_odd,
+        residual_odd,
+        out_even,
+        out_odd,
+        post,
+        comb,
+        rms_history,
+    ):
+        if wave == 0 or padded_rows == tokens:
+            T.copy(x[first_row, :], x_tile[0, :])
+            T.copy(residual[first_row, :, :], residual_tile[0, :, :])
+            T.copy(post_mix[first_row : first_row + aiv_rows, :], post[:aiv_rows, :])
+            T.copy(comb_res_mix[first_row : first_row + aiv_rows, :, :], comb[:aiv_rows, :, :])
+        else:
+            src0 = T.min(first_row, tokens - 2)
+            T.copy(x[src0, :], x_tile[0, :])
+            T.copy(residual[src0, :, :], residual_tile[0, :, :])
+            for u in T.Serial(aiv_rows // 2):
+                start = T.min(first_row + u * 2, tokens - 2)
+                T.copy(post_mix[start : start + 2, :], post[u * 2 : u * 2 + 2, :])
+                T.copy(comb_res_mix[start : start + 2, :, :], comb[u * 2 : u * 2 + 2, :, :])
+        # Keep the slots distinct so the next DMA has no dependency on
+        # the current vector computation. Only the final even prefetch is masked.
+        for pair in T.Serial(aiv_rows // 2):
+            local_row = pair * 2
+            row = first_row + local_row
+            T.copy(x[T.min(row, tokens - 2) + 1, :], x_odd[0, :])
+            T.copy(residual[T.min(row, tokens - 2) + 1, :, :], residual_odd[0, :, :])
+            preload_post_row(x_tile, residual_tile, out_even, post, comb, rms_history, wave, local_row)
+            T.copy(out_even[0, :, :], new_residual[row, :, :], l2_cache_ctrl="NORMAL_LV")
+            local_row = pair * 2 + 1
+            row = first_row + local_row
+            if pair + 1 < aiv_rows // 2:
+                T.copy(x[T.min(row + 1, tokens - 2), :], x_tile[0, :])
+                T.copy(residual[T.min(row + 1, tokens - 2), :, :], residual_tile[0, :, :])
+            preload_post_row(x_odd, residual_odd, out_odd, post, comb, rms_history, wave, local_row)
+            T.copy(out_odd[0, :, :], new_residual[row, :, :], l2_cache_ctrl="NORMAL_LV")
+
+    @T.macro
+    def post_edge(
+        first_row,
+        aiv_rows,
+        wave,
+        x,
+        residual,
+        post_mix,
+        comb_res_mix,
+        new_residual,
+        x_tile,
+        residual_tile,
+        x_odd,
+        residual_odd,
+        out_even,
+        out_odd,
+        post,
+        comb,
+        rms_history,
+    ):
+        input_row = T.min(first_row, tokens - aiv_rows)
+        T.copy(x[input_row, :], x_tile[0, :])
+        T.copy(residual[input_row, :, :], residual_tile[0, :, :])
+        T.copy(post_mix[input_row : input_row + aiv_rows, :], post[:aiv_rows, :])
+        T.copy(comb_res_mix[input_row : input_row + aiv_rows, :, :], comb[:aiv_rows, :, :])
+        # Keep the slots distinct so the next DMA has no dependency on
+        # the current vector computation. Only the final even prefetch is masked.
+        for pair in T.Serial(aiv_rows // 2):
+            local_row = pair * 2
+            row = input_row + local_row
+            T.copy(x[row + 1, :], x_odd[0, :])
+            T.copy(residual[row + 1, :, :], residual_odd[0, :, :])
+            preload_post_row(x_tile, residual_tile, out_even, post, comb, rms_history, wave, local_row)
+            T.copy(out_even[0, :, :], new_residual[first_row + local_row, :, :], l2_cache_ctrl="NORMAL_LV")
+            local_row = pair * 2 + 1
+            row = input_row + local_row
+            if pair + 1 < aiv_rows // 2:
+                T.copy(x[row + 1, :], x_tile[0, :])
+                T.copy(residual[row + 1, :, :], residual_tile[0, :, :])
+            preload_post_row(x_odd, residual_odd, out_odd, post, comb, rms_history, wave, local_row)
+            T.copy(out_odd[0, :, :], new_residual[first_row + local_row, :, :], l2_cache_ctrl="NORMAL_LV")
+
+    emit_post_wave = post_edge if kind == "edge" else post_full if kind == "repeated" else post_tail
 
     @T.prim_func
     def main(
@@ -254,19 +378,19 @@ def cann_wave_program(tokens, m0, m1, band, sinkhorn_iters: int):
             shift_indices = T.alloc_shared((3, 64), "uint32")
             scales = T.alloc_shared((3,), "float32")
             bases = T.alloc_shared((PROJECTION_ROWS,), "float32")
-            a0 = T.alloc_l1((32, GEMM_K), "bfloat16")
+            a0 = T.alloc_l1((capacity, GEMM_K), "bfloat16")
             b0 = T.alloc_l1((PROJECTION_COLS, GEMM_K), "bfloat16")
-            a1 = T.alloc_l1((32, GEMM_K), "bfloat16")
+            a1 = T.alloc_l1((capacity, GEMM_K), "bfloat16")
             b1 = T.alloc_l1((PROJECTION_COLS, GEMM_K), "bfloat16")
             c0 = T.alloc_l1((PROJECTION_COLS, GEMM_K), "bfloat16")
             c1 = T.alloc_l1((PROJECTION_COLS, GEMM_K), "bfloat16")
-            accum = T.alloc_l0c((2, 32, PROJECTION_COLS), "float32")
-            pinned = T.alloc_l1((PERSIST, PROJECTION_COLS, GEMM_K), "bfloat16")
+            accum = T.alloc_l0c((2, capacity, PROJECTION_COLS), "float32")
+            pinned = T.alloc_l1((pinned_count, PROJECTION_COLS, GEMM_K), "bfloat16")
             T.annotate_buffer_versions({a0: 1, b0: 1, a1: 1, b1: 1, c0: 1, c1: 1, pinned: 1})
             # C contains the first pair until it is consumed by both waves.
             weight(0, fn, c0)
             weight(1, fn, c1)
-            for slot in T.Serial(PERSIST):
+            for slot in T.Serial(pinned_count):
                 for head in T.Unroll(HC_MULT):
                     T.copy(
                         fn[
@@ -277,7 +401,7 @@ def cann_wave_program(tokens, m0, m1, band, sinkhorn_iters: int):
                         pinned[slot, :PROJECTION_ROWS, head * TILE : (head + 1) * TILE],
                     )
 
-            weight(4, fn, b0)
+            weight(next_weight, fn, b0)
             weight(5, fn, b1)
             T.copy(mix_scales, scales)
             T.copy(mix_bases, bases)
@@ -314,7 +438,7 @@ def cann_wave_program(tokens, m0, m1, band, sinkhorn_iters: int):
                 post_comb,
                 rms_history,
             )
-            project(r0, start0, new_residual, fn, 0, parts, a0, b0, a1, b1, accum, pinned, c0, c1)
+            project_wave(r0, start0, new_residual, fn, 0, parts, a0, b0, a1, b1, accum, pinned, c0, c1)
             emit_post_wave(
                 first1,
                 r1,
@@ -334,7 +458,7 @@ def cann_wave_program(tokens, m0, m1, band, sinkhorn_iters: int):
                 post_comb,
                 rms_history,
             )
-            project(r1, start1, new_residual, fn, 1, parts, a0, b0, a1, b1, accum, pinned, c0, c1)
+            project_wave(r1, start1, new_residual, fn, 1, parts, a0, b0, a1, b1, accum, pinned, c0, c1)
             emit_epilogue_wave(
                 first0,
                 r0,

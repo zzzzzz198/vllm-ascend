@@ -28,9 +28,9 @@ and documentation examples and links together.
 [megaMHC](docs/mega_mhc.md) is opt-in. The [package](mega_mhc/) contains
 the wrapper and weight packing in `__init__.py`, dispatch in `schedule.py`,
 row kernels in `projection.py` and `epilogue.py`, and shared macros in
-`common.py`. The wave implementations are `single.py`, `paired.py`,
-`double.py`, `bands.py`, `balanced.py`, `edge.py`, `repeated.py`,
-`dynamic.py` and `planes.py`.
+`common.py`. The wave implementations are `single.py`, `double.py`, `bands.py`,
+`balanced.py`, `dynamic.py` and `planes.py`. Padded, full and short waves
+share the same mixed kernel in `bands.py`.
 
 ## GDN RecoverSSM adapter
 

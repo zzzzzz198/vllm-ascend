@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tilelang.ascend.language as T
 
-from .common import GEMM_K, buffered_even, buffered_odd, flush, preload_post_row
+from .bands import emit_epilogue_wave, weight
+from .common import GEMM_K, flush, preload_post_row
 from .projection import HC_MULT, HIDDEN_SIZE, PROJECTION_COLS, PROJECTION_ROWS, REDUCTION_SIZE
 
 TILE = GEMM_K // HC_MULT
@@ -12,15 +13,6 @@ HALF = HIDDEN_SIZE // TILE // 2
 PERSIST = 3
 
 OFFSET = 2
-
-
-@T.macro
-def weight(k, fn, dst):
-    for head in T.Unroll(HC_MULT):
-        T.copy(
-            fn[:PROJECTION_ROWS, head * HIDDEN_SIZE + k * TILE : head * HIDDEN_SIZE + (k + 1) * TILE],
-            dst[:PROJECTION_ROWS, head * TILE : (head + 1) * TILE],
-        )
 
 
 @T.macro
@@ -81,7 +73,7 @@ def cann_wave_program(tokens, m0, sinkhorn_iters: int):
     r0 = m0 // 2
     aiv_rows = r0
 
-    post_row, even_row, odd_row = preload_post_row, buffered_even, buffered_odd
+    post_row = preload_post_row
 
     @T.macro
     def emit_post_wave(
@@ -146,74 +138,6 @@ def cann_wave_program(tokens, m0, sinkhorn_iters: int):
                     T.copy(residual[T.min(row + 1, tokens - 2), :, :], residual_tile[0, :, :])
                 post_row(x_odd, residual_odd, out_odd, post, comb, rms_history, wave, local_row)
                 T.copy(out_odd[0, :, :], new_residual[row, :, :], l2_cache_ctrl="NORMAL_LV")
-
-    @T.macro
-    def emit_epilogue_wave(
-        first_row,
-        aiv_rows,
-        wave,
-        new_residual,
-        new_post_mix,
-        new_comb_res_mix,
-        y,
-        rms_norm_eps,
-        hc_norm_eps,
-        hc_pre_eps,
-        hc_post_scale,
-        x2,
-        residual_odd,
-        h_in,
-        gamma,
-        parts,
-        pre,
-        scales,
-        bases,
-        rms_history,
-        sink_values,
-        even_state,
-        work0,
-        work1,
-    ):
-        # The first half of the group computes pre, the other half computes post.
-        # Each lane also supplies two entries for the diagonal Sinkhorn layout.
-        # Use the same sequence of barriers for every lane.
-        with T.SimtVF(threads=aiv_rows * 2 * HC_MULT):
-            for half, local_row, j in T.Parallel(2, aiv_rows, HC_MULT):
-                inv = T.rsqrt(rms_history[wave % 3, local_row] / REDUCTION_SIZE + hc_norm_eps)
-                for bit in T.Unroll(2):
-                    i = half * 2 + bit
-                    index = 2 * HC_MULT + i * HC_MULT + j
-                    coeff = parts[2 * wave, local_row, index] + parts[2 * wave + 1, local_row, index]
-                    sink_values[(i + j) % 2 + ((i // 2 + j // 2) % 2) * 2, local_row * HC_MULT + i] = (
-                        coeff * inv * scales[2] + bases[index]
-                    )
-                col = half * HC_MULT + j
-                value = parts[2 * wave, local_row, col] + parts[2 * wave + 1, local_row, col]
-                num = T.if_then_else(half == 0, T.float32(1.0), hc_post_scale)
-                eps = T.if_then_else(half == 0, hc_pre_eps, T.float32(0.0))
-                pre[half * aiv_rows + local_row, j] = (
-                    num / (1.0 + T.exp(-(value * inv * scales[half] + bases[col]))) + eps
-                )
-            T.sync_threads()
-        T.copy(pre[aiv_rows : 2 * aiv_rows, :], new_post_mix[first_row : first_row + aiv_rows, :])
-        # The selected residual buffers have one slot each.
-        # Finish the last two Post rows directly from the two live slots.
-        # Refilling the even slot overlaps processing the last odd row.
-        even_row(x2, h_in, gamma, pre, rms_norm_eps, aiv_rows - 2, even_state, work0, work1)
-        T.copy(new_residual[first_row, :, :], x2[0, :, :])
-        odd_row(residual_odd, h_in, gamma, pre, rms_norm_eps, aiv_rows - 1, even_state, work0, work1)
-        T.copy(h_in, y[first_row + aiv_rows - 2 : first_row + aiv_rows, :])
-        for pair in T.Serial(aiv_rows // 2 - 1):
-            local_row = pair * 2
-            row = first_row + local_row
-            T.copy(new_residual[row + 1, :, :], residual_odd[0, :, :])
-            even_row(x2, h_in, gamma, pre, rms_norm_eps, local_row, even_state, work0, work1)
-            local_row = pair * 2 + 1
-            row = first_row + local_row
-            if pair + 1 < aiv_rows // 2 - 1:
-                T.copy(new_residual[row + 1, :, :], x2[0, :, :])
-            odd_row(residual_odd, h_in, gamma, pre, rms_norm_eps, local_row, even_state, work0, work1)
-            T.copy(h_in, y[row - 1 : row + 1, :])
 
     @T.prim_func
     def main(

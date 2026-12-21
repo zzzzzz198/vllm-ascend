@@ -16,15 +16,18 @@ Key = tuple[str, tuple[int, ...]]
 
 
 def _programs(key: Key):
-    from . import balanced, bands, double, dynamic, edge, epilogue, paired, planes, projection, repeated, single
+    from . import balanced, bands, double, dynamic, epilogue, planes, projection, single
 
     name, args = key
     if name in ("split", "row", "packed"):
         m, k, batch = args
         if name == "split":
-            return projection.split_program(k, m, "bfloat16"), epilogue.split_epilogue(k, m, 20)
-        post = projection.packed_program if name == "packed" else projection.row_program
-        return post(k, m, "bfloat16", shared_accum=k > 1), epilogue.epilogue_program(k, m, 20, batch)
+            return projection.split_program(k, m), epilogue.split_epilogue(k, m, 20)
+        return projection.row_program(k, m, packed=name == "packed"), epilogue.epilogue_program(k, m, 20, batch)
+    if name in ("paired", "bands", "repeated", "edge"):
+        return (bands.band_program(name, *args, 20),)
+    if name in ("dynamic", "pulse"):
+        return (dynamic.grid_program(*args, 20, full=name == "pulse"),)
     if name == "retain":
         import tilelang.ascend.language as T
 
@@ -32,15 +35,9 @@ def _programs(key: Key):
         return (planes.cann_wave_program(tokens, tokens // 1024, 20),)
     build = {
         "single": single.cann_wave_program,
-        "paired": paired.cann_wave_program,
-        "bands": bands.cann_wave_program,
         "balanced": balanced.cann_wave_program,
-        "edge": edge.cann_wave_program,
-        "repeated": repeated.cann_wave_program,
-        "double": double.cann_wave_program,
-        "partial": double.partial_program,
-        "dynamic": dynamic.grid_program,
-        "pulse": dynamic.full_grid_program,
+        "double": double.double_program,
+        "partial": double.double_program,
         "planes": planes.grid_program,
     }[name]
     return (build(*args, 20),)

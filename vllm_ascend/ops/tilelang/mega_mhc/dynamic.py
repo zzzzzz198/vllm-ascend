@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tilelang.ascend.language as T
 
-from .common import CORES, GEMM_K, WAVE_ROWS, normalize
+from .common import CORES, GEMM_K, normalize
 from .projection import HC_MULT, HIDDEN_SIZE, PROJECTION_COLS, PROJECTION_ROWS, REDUCTION_SIZE
 
 TILE = GEMM_K // HC_MULT
@@ -59,20 +59,7 @@ def project(row_start, live, new_residual, fn, wave, parts, a_l1, b_l1, accum, p
 
 
 @T.macro
-def flush(count, first, new_comb_res_mix, sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters):
-    normalize(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters)
-    with T.SimtVF(threads=128):
-        for local_row, i, j in T.Parallel(16, HC_MULT, HC_MULT):
-            if local_row < count:
-                diag = (i + j) % 2 + ((i // 2 + j // 2) % 2) * 2
-                if sinkhorn_iters > 0:
-                    new_comb_res_mix[first + local_row, i, j] = sink_output[diag, local_row * HC_MULT + j]
-                else:
-                    new_comb_res_mix[first + local_row, i, j] = sink_values[diag, local_row * HC_MULT + i]
-
-
-@T.macro
-def compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local_row):
+def compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local_row, ping_pong):
     with T.SimdVF():
         fp32_mask = T.simd.pset(32, "PAT_ALL")
         bf16_mask = T.simd.pset(16, "PAT_ALL")
@@ -102,7 +89,9 @@ def compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local
                     values[output_head] = T.simd.vmul(x_value, post_regs[output_head], mask=fp32_mask)
                 for input_head in T.Unroll(HC_MULT):
                     source = T.simd.vcvt(
-                        T.simd.vld(residual_tile[wave % 2, input_head, vector * 64], dist="UNPK_B16"),
+                        T.simd.vld(
+                            residual_tile[wave % 2 if ping_pong else 0, input_head, vector * 64], dist="UNPK_B16"
+                        ),
                         "float32",
                         mask=bf16_mask,
                     )
@@ -117,7 +106,7 @@ def compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local
                     rounded = T.simd.vcvt(values[output_head], "bfloat16", mask=bf16_mask)
                     T.simd.vmula(square_acc[output_head], values[output_head], values[output_head], mask=fp32_mask)
                     T.simd.vsts(
-                        residual_tile[wave % 2, output_head, vector * 64],
+                        residual_tile[wave % 2 if ping_pong else 0, output_head, vector * 64],
                         rounded,
                         dist="PK_B32",
                         extent=64,
@@ -132,54 +121,6 @@ def compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local
             )
         )
         T.simd.vsts(rms_history[wave % 3, local_row], total, scalar_mask, dist="ONEPT_B32", extent=1)
-
-
-@T.macro
-def emit_post_wave(
-    first_row,
-    count,
-    wave,
-    x,
-    residual,
-    post_mix,
-    comb_res_mix,
-    new_residual,
-    x_tile,
-    residual_tile,
-    x_odd,
-    residual_odd,
-    post,
-    comb,
-    rms_history,
-):
-    T.copy(x[first_row, :], x_tile[0, :])
-    T.copy(residual[first_row, :, :], residual_tile[wave % 2, :, :])
-    T.copy(post_mix[first_row : first_row + count, :], post[:count, :])
-    T.copy(comb_res_mix[first_row : first_row + count, :, :], comb[:count, :, :])
-    # Keep the slots distinct so the next DMA has no dependency on
-    # the current vector computation. Only the final even prefetch is masked.
-    for pair in T.Serial(count // 2):
-        local_row = pair * 2
-        row = first_row + local_row
-        T.copy(x[row + 1, :], x_odd[0, :])
-        T.copy(residual[row + 1, :, :], residual_odd[wave % 2, :, :])
-        compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local_row)
-        T.copy(
-            residual_tile[wave % 2, :, :],
-            new_residual[wave, row - wave * new_residual.shape[1], :, :],
-            l2_cache_ctrl="NORMAL_LV",
-        )
-        local_row = pair * 2 + 1
-        row = first_row + local_row
-        if pair + 1 < count // 2:
-            T.copy(x[row + 1, :], x_tile[0, :])
-            T.copy(residual[row + 1, :, :], residual_tile[wave % 2, :, :])
-        compute_post_row(x_odd, residual_odd, post, comb, rms_history, wave, local_row)
-        T.copy(
-            residual_odd[wave % 2, :, :],
-            new_residual[wave, row - wave * new_residual.shape[1], :, :],
-            l2_cache_ctrl="NORMAL_LV",
-        )
 
 
 @T.macro
@@ -238,68 +179,196 @@ def compute_epilogue_row(x2, h_in, gamma, pre, rms_norm_eps, local_row, wave):
 
 
 @T.macro
-def emit_epilogue_wave(
-    first_row,
-    count,
-    wave,
-    new_residual,
-    new_post_mix,
-    new_comb_res_mix,
-    y,
-    rms_norm_eps,
-    hc_norm_eps,
-    hc_pre_eps,
-    hc_post_scale,
-    x2,
-    residual_odd,
-    h_in,
-    gamma,
-    parts,
-    pre,
-    scales,
-    bases,
-    rms_history,
-    sink_values,
-):
-    with T.SimtVF(threads=128):
-        for local_row, i, j in T.Parallel(16, HC_MULT, HC_MULT):
-            if local_row < count:
-                inv = T.rsqrt(rms_history[wave % 3, local_row] / REDUCTION_SIZE + hc_norm_eps)
-                index = 2 * HC_MULT + i * HC_MULT + j
-                coeff = parts[2 * wave, local_row, index] + parts[2 * wave + 1, local_row, index]
-                sink_values[(i + j) % 2 + ((i // 2 + j // 2) % 2) * 2, local_row * HC_MULT + i] = (
-                    coeff * inv * scales[2] + bases[index]
+def pulse_compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local_row, ping_pong):
+    with T.SimdVF():
+        fp32_mask = T.simd.pset(32, "PAT_ALL")
+        bf16_mask = T.simd.pset(16, "PAT_ALL")
+        square_acc = T.simd.alloc_local((HC_MULT,), "float32")
+        for output_head in T.Unroll(HC_MULT):
+            square_acc[output_head] = T.simd.vdup(T.float32(0), "float32")
+        post_regs = T.simd.alloc_local((HC_MULT,), "float32")
+        comb_regs = T.simd.alloc_local((HC_MULT * HC_MULT,), "float32")
+        for output_head in T.Unroll(HC_MULT):
+            post_regs[output_head] = T.simd.vld(post[local_row, output_head], dist="BRC_B32")
+        for input_head in T.Unroll(HC_MULT):
+            for output_head in T.Unroll(HC_MULT):
+                comb_regs[input_head * HC_MULT + output_head] = T.simd.vld(
+                    comb[local_row, input_head, output_head], dist="BRC_B32"
                 )
-                if i == 0:
-                    coef0 = parts[2 * wave, local_row, j] + parts[2 * wave + 1, local_row, j]
-                    coef1 = parts[2 * wave, local_row, j + HC_MULT] + parts[2 * wave + 1, local_row, j + HC_MULT]
-                    pre[local_row, j] = 1.0 / (1.0 + T.exp(-(coef0 * inv * scales[0] + bases[j]))) + hc_pre_eps
-                    new_post_mix[first_row + local_row, j] = hc_post_scale / (
-                        1.0 + T.exp(-(coef1 * inv * scales[1] + bases[j + HC_MULT]))
+        # Interleave neighboring vectors while retaining the RMS sum order.
+        for vpair in T.Serial(HIDDEN_SIZE // 128):
+            for part in T.Unroll(2):
+                vector = vpair * 2 + part
+                values = T.simd.alloc_local((HC_MULT,), "float32")
+                x_value = T.simd.vcvt(
+                    T.simd.vld(x_tile[0, vector * 64], dist="UNPK_B16"),
+                    "float32",
+                    mask=bf16_mask,
+                )
+                for output_head in T.Unroll(HC_MULT):
+                    values[output_head] = T.simd.vmul(x_value, post_regs[output_head], mask=fp32_mask)
+                for input_head in T.Unroll(HC_MULT):
+                    source = T.simd.vcvt(
+                        T.simd.vld(
+                            residual_tile[wave % 2 if ping_pong else 0, input_head, vector * 64], dist="UNPK_B16"
+                        ),
+                        "float32",
+                        mask=bf16_mask,
                     )
-        T.sync_threads()
-    # Finish the last two Post rows directly from the two live slots.
-    # Refilling the even slot overlaps processing the last odd row.
-    compute_epilogue_row(x2, h_in, gamma, pre, rms_norm_eps, count - 2, wave)
-    T.copy(new_residual[wave, first_row - wave * new_residual.shape[1], :, :], x2[wave % 2, :, :])
-    compute_epilogue_row(residual_odd, h_in, gamma, pre, rms_norm_eps, count - 1, wave)
-    T.copy(h_in, y[first_row + count - 2 : first_row + count, :])
-    for pair in T.Serial(count // 2 - 1):
-        local_row = pair * 2
-        row = first_row + local_row
-        T.copy(new_residual[wave, row + 1 - wave * new_residual.shape[1], :, :], residual_odd[wave % 2, :, :])
-        compute_epilogue_row(x2, h_in, gamma, pre, rms_norm_eps, local_row, wave)
-        local_row = pair * 2 + 1
-        row = first_row + local_row
-        if pair + 1 < count // 2 - 1:
-            T.copy(new_residual[wave, row + 1 - wave * new_residual.shape[1], :, :], x2[wave % 2, :, :])
-        compute_epilogue_row(residual_odd, h_in, gamma, pre, rms_norm_eps, local_row, wave)
-        T.copy(h_in, y[row - 1 : row + 1, :])
+                    for output_head in T.Unroll(HC_MULT):
+                        T.simd.vmula(
+                            values[output_head],
+                            source,
+                            comb_regs[input_head * HC_MULT + output_head],
+                            mask=fp32_mask,
+                        )
+                # Finish all four FP32 accumulations before rounding and storing.
+                for output_head in T.Unroll(HC_MULT):
+                    T.simd.vmula(square_acc[output_head], values[output_head], values[output_head], mask=fp32_mask)
+                for output_head in T.Unroll(HC_MULT):
+                    rounded = T.simd.vcvt(values[output_head], "bfloat16", mask=bf16_mask)
+                    T.simd.vsts(
+                        residual_tile[wave % 2 if ping_pong else 0, output_head, vector * 64],
+                        rounded,
+                        dist="PK_B32",
+                        extent=64,
+                    )
+        scalar_mask = T.simd.pset(32, "PAT_VL1")
+        total = T.simd.vdupv(
+            T.simd.vcadd(
+                T.simd.vadd(
+                    T.simd.vadd(square_acc[0], square_acc[1]),
+                    T.simd.vadd(square_acc[2], square_acc[3]),
+                )
+            )
+        )
+        T.simd.vsts(rms_history[wave % 3, local_row], total, scalar_mask, dist="ONEPT_B32", extent=1)
 
 
-def grid_program(waves: int, low: int, sinkhorn_iters: int):
+def grid_program(waves: int, low: int, sinkhorn_iters: int, full: bool):
     tokens = T.dynamic("tokens")
     grid = T.dynamic("grid")
+
+    threads = 256 if full else 128
+    post_row = pulse_compute_post_row if full else compute_post_row
+
+    @T.macro
+    def flush(count, first, new_comb_res_mix, sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters):
+        normalize(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters)
+        with T.SimtVF(threads=threads):
+            for local_row, i, j in T.Parallel(16, HC_MULT, HC_MULT):
+                if local_row < count:
+                    diag = (i + j) % 2 + ((i // 2 + j // 2) % 2) * 2
+                    if sinkhorn_iters > 0:
+                        new_comb_res_mix[first + local_row, i, j] = sink_output[diag, local_row * HC_MULT + j]
+                    else:
+                        new_comb_res_mix[first + local_row, i, j] = sink_values[diag, local_row * HC_MULT + i]
+
+    @T.macro
+    def emit_post_wave(
+        first_row,
+        count,
+        wave,
+        x,
+        residual,
+        post_mix,
+        comb_res_mix,
+        new_residual,
+        x_tile,
+        residual_tile,
+        x_odd,
+        residual_odd,
+        post,
+        comb,
+        rms_history,
+    ):
+        T.copy(x[first_row, :], x_tile[0, :])
+        T.copy(residual[first_row, :, :], residual_tile[wave % 2, :, :])
+        T.copy(post_mix[first_row : first_row + count, :], post[:count, :])
+        T.copy(comb_res_mix[first_row : first_row + count, :, :], comb[:count, :, :])
+        # Keep the slots distinct so the next DMA has no dependency on
+        # the current vector computation. Only the final even prefetch is masked.
+        for pair in T.Serial(count // 2):
+            local_row = pair * 2
+            row = first_row + local_row
+            T.copy(x[row + 1, :], x_odd[0, :])
+            T.copy(residual[row + 1, :, :], residual_odd[wave % 2, :, :])
+            post_row(x_tile, residual_tile, post, comb, rms_history, wave, local_row, True)
+            T.copy(
+                residual_tile[wave % 2, :, :],
+                new_residual[wave, row - wave * new_residual.shape[1], :, :],
+                l2_cache_ctrl="NORMAL_LV",
+            )
+            local_row = pair * 2 + 1
+            row = first_row + local_row
+            if pair + 1 < count // 2:
+                T.copy(x[row + 1, :], x_tile[0, :])
+                T.copy(residual[row + 1, :, :], residual_tile[wave % 2, :, :])
+            post_row(x_odd, residual_odd, post, comb, rms_history, wave, local_row, True)
+            T.copy(
+                residual_odd[wave % 2, :, :],
+                new_residual[wave, row - wave * new_residual.shape[1], :, :],
+                l2_cache_ctrl="NORMAL_LV",
+            )
+
+    @T.macro
+    def emit_epilogue_wave(
+        first_row,
+        count,
+        wave,
+        new_residual,
+        new_post_mix,
+        new_comb_res_mix,
+        y,
+        rms_norm_eps,
+        hc_norm_eps,
+        hc_pre_eps,
+        hc_post_scale,
+        x2,
+        residual_odd,
+        h_in,
+        gamma,
+        parts,
+        pre,
+        scales,
+        bases,
+        rms_history,
+        sink_values,
+    ):
+        with T.SimtVF(threads=threads):
+            for local_row, i, j in T.Parallel(16, HC_MULT, HC_MULT):
+                if local_row < count:
+                    inv = T.rsqrt(rms_history[wave % 3, local_row] / REDUCTION_SIZE + hc_norm_eps)
+                    index = 2 * HC_MULT + i * HC_MULT + j
+                    coeff = parts[2 * wave, local_row, index] + parts[2 * wave + 1, local_row, index]
+                    sink_values[(i + j) % 2 + ((i // 2 + j // 2) % 2) * 2, local_row * HC_MULT + i] = (
+                        coeff * inv * scales[2] + bases[index]
+                    )
+                    if i == 0:
+                        coef0 = parts[2 * wave, local_row, j] + parts[2 * wave + 1, local_row, j]
+                        coef1 = parts[2 * wave, local_row, j + HC_MULT] + parts[2 * wave + 1, local_row, j + HC_MULT]
+                        pre[local_row, j] = 1.0 / (1.0 + T.exp(-(coef0 * inv * scales[0] + bases[j]))) + hc_pre_eps
+                        new_post_mix[first_row + local_row, j] = hc_post_scale / (
+                            1.0 + T.exp(-(coef1 * inv * scales[1] + bases[j + HC_MULT]))
+                        )
+            T.sync_threads()
+        # Finish the last two Post rows directly from the two live slots.
+        # Refilling the even slot overlaps processing the last odd row.
+        compute_epilogue_row(x2, h_in, gamma, pre, rms_norm_eps, count - 2, wave)
+        T.copy(new_residual[wave, first_row - wave * new_residual.shape[1], :, :], x2[wave % 2, :, :])
+        compute_epilogue_row(residual_odd, h_in, gamma, pre, rms_norm_eps, count - 1, wave)
+        T.copy(h_in, y[first_row + count - 2 : first_row + count, :])
+        for pair in T.Serial(count // 2 - 1):
+            local_row = pair * 2
+            row = first_row + local_row
+            T.copy(new_residual[wave, row + 1 - wave * new_residual.shape[1], :, :], residual_odd[wave % 2, :, :])
+            compute_epilogue_row(x2, h_in, gamma, pre, rms_norm_eps, local_row, wave)
+            local_row = pair * 2 + 1
+            row = first_row + local_row
+            if pair + 1 < count // 2 - 1:
+                T.copy(new_residual[wave, row + 1 - wave * new_residual.shape[1], :, :], x2[wave % 2, :, :])
+            compute_epilogue_row(residual_odd, h_in, gamma, pre, rms_norm_eps, local_row, wave)
+            T.copy(h_in, y[row - 1 : row + 1, :])
 
     @T.prim_func
     def main(
@@ -469,372 +538,5 @@ def grid_program(waves: int, low: int, sinkhorn_iters: int):
                 sink_values,
             )
             flush(count, final, new_comb_res_mix, sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters)
-
-    return main
-
-
-SUB_ROWS = WAVE_ROWS // CORES
-
-
-@T.macro
-def pulse_flush(count, first, new_comb_res_mix, sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters):
-    normalize(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters)
-    with T.SimtVF(threads=SUB_ROWS * HC_MULT * HC_MULT):
-        for local_row, i, j in T.Parallel(SUB_ROWS, HC_MULT, HC_MULT):
-            if local_row < count:
-                diag = (i + j) % 2 + ((i // 2 + j // 2) % 2) * 2
-                if sinkhorn_iters > 0:
-                    new_comb_res_mix[first + local_row, i, j] = sink_output[diag, local_row * HC_MULT + j]
-                else:
-                    new_comb_res_mix[first + local_row, i, j] = sink_values[diag, local_row * HC_MULT + i]
-
-
-@T.macro
-def pulse_compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local_row):
-    with T.SimdVF():
-        fp32_mask = T.simd.pset(32, "PAT_ALL")
-        bf16_mask = T.simd.pset(16, "PAT_ALL")
-        square_acc = T.simd.alloc_local((HC_MULT,), "float32")
-        for output_head in T.Unroll(HC_MULT):
-            square_acc[output_head] = T.simd.vdup(T.float32(0), "float32")
-        post_regs = T.simd.alloc_local((HC_MULT,), "float32")
-        comb_regs = T.simd.alloc_local((HC_MULT * HC_MULT,), "float32")
-        for output_head in T.Unroll(HC_MULT):
-            post_regs[output_head] = T.simd.vld(post[local_row, output_head], dist="BRC_B32")
-        for input_head in T.Unroll(HC_MULT):
-            for output_head in T.Unroll(HC_MULT):
-                comb_regs[input_head * HC_MULT + output_head] = T.simd.vld(
-                    comb[local_row, input_head, output_head], dist="BRC_B32"
-                )
-        # Interleave neighboring vectors while retaining the RMS sum order.
-        for vpair in T.Serial(HIDDEN_SIZE // 128):
-            for part in T.Unroll(2):
-                vector = vpair * 2 + part
-                values = T.simd.alloc_local((HC_MULT,), "float32")
-                x_value = T.simd.vcvt(
-                    T.simd.vld(x_tile[0, vector * 64], dist="UNPK_B16"),
-                    "float32",
-                    mask=bf16_mask,
-                )
-                for output_head in T.Unroll(HC_MULT):
-                    values[output_head] = T.simd.vmul(x_value, post_regs[output_head], mask=fp32_mask)
-                for input_head in T.Unroll(HC_MULT):
-                    source = T.simd.vcvt(
-                        T.simd.vld(residual_tile[wave % 2, input_head, vector * 64], dist="UNPK_B16"),
-                        "float32",
-                        mask=bf16_mask,
-                    )
-                    for output_head in T.Unroll(HC_MULT):
-                        T.simd.vmula(
-                            values[output_head],
-                            source,
-                            comb_regs[input_head * HC_MULT + output_head],
-                            mask=fp32_mask,
-                        )
-                # Finish all four FP32 accumulations before rounding and storing.
-                for output_head in T.Unroll(HC_MULT):
-                    T.simd.vmula(square_acc[output_head], values[output_head], values[output_head], mask=fp32_mask)
-                for output_head in T.Unroll(HC_MULT):
-                    rounded = T.simd.vcvt(values[output_head], "bfloat16", mask=bf16_mask)
-                    T.simd.vsts(
-                        residual_tile[wave % 2, output_head, vector * 64],
-                        rounded,
-                        dist="PK_B32",
-                        extent=64,
-                    )
-        scalar_mask = T.simd.pset(32, "PAT_VL1")
-        total = T.simd.vdupv(
-            T.simd.vcadd(
-                T.simd.vadd(
-                    T.simd.vadd(square_acc[0], square_acc[1]),
-                    T.simd.vadd(square_acc[2], square_acc[3]),
-                )
-            )
-        )
-        T.simd.vsts(rms_history[wave % 3, local_row], total, scalar_mask, dist="ONEPT_B32", extent=1)
-
-
-@T.macro
-def pulse_emit_post_wave(
-    first_row,
-    count,
-    wave,
-    x,
-    residual,
-    post_mix,
-    comb_res_mix,
-    new_residual,
-    x_tile,
-    residual_tile,
-    x_odd,
-    residual_odd,
-    post,
-    comb,
-    rms_history,
-):
-    T.copy(x[first_row, :], x_tile[0, :])
-    T.copy(residual[first_row, :, :], residual_tile[wave % 2, :, :])
-    T.copy(post_mix[first_row : first_row + count, :], post[:count, :])
-    T.copy(comb_res_mix[first_row : first_row + count, :, :], comb[:count, :, :])
-    # Keep the slots distinct so the next DMA has no dependency on
-    # the current vector computation. Only the final even prefetch is masked.
-    for pair in T.Serial(count // 2):
-        local_row = pair * 2
-        row = first_row + local_row
-        T.copy(x[row + 1, :], x_odd[0, :])
-        T.copy(residual[row + 1, :, :], residual_odd[wave % 2, :, :])
-        pulse_compute_post_row(x_tile, residual_tile, post, comb, rms_history, wave, local_row)
-        T.copy(
-            residual_tile[wave % 2, :, :],
-            new_residual[wave, row - wave * new_residual.shape[1], :, :],
-            l2_cache_ctrl="NORMAL_LV",
-        )
-        local_row = pair * 2 + 1
-        row = first_row + local_row
-        if pair + 1 < count // 2:
-            T.copy(x[row + 1, :], x_tile[0, :])
-            T.copy(residual[row + 1, :, :], residual_tile[wave % 2, :, :])
-        pulse_compute_post_row(x_odd, residual_odd, post, comb, rms_history, wave, local_row)
-        T.copy(
-            residual_odd[wave % 2, :, :],
-            new_residual[wave, row - wave * new_residual.shape[1], :, :],
-            l2_cache_ctrl="NORMAL_LV",
-        )
-
-
-@T.macro
-def pulse_emit_epilogue_wave(
-    first_row,
-    count,
-    wave,
-    new_residual,
-    new_post_mix,
-    new_comb_res_mix,
-    y,
-    rms_norm_eps,
-    hc_norm_eps,
-    hc_pre_eps,
-    hc_post_scale,
-    x2,
-    residual_odd,
-    h_in,
-    gamma,
-    parts,
-    pre,
-    scales,
-    bases,
-    rms_history,
-    sink_values,
-):
-    with T.SimtVF(threads=SUB_ROWS * HC_MULT * HC_MULT):
-        for local_row, i, j in T.Parallel(SUB_ROWS, HC_MULT, HC_MULT):
-            if local_row < count:
-                inv = T.rsqrt(rms_history[wave % 3, local_row] / REDUCTION_SIZE + hc_norm_eps)
-                index = 2 * HC_MULT + i * HC_MULT + j
-                coeff = parts[2 * wave, local_row, index] + parts[2 * wave + 1, local_row, index]
-                sink_values[(i + j) % 2 + ((i // 2 + j // 2) % 2) * 2, local_row * HC_MULT + i] = (
-                    coeff * inv * scales[2] + bases[index]
-                )
-                if i == 0:
-                    coef0 = parts[2 * wave, local_row, j] + parts[2 * wave + 1, local_row, j]
-                    coef1 = parts[2 * wave, local_row, j + HC_MULT] + parts[2 * wave + 1, local_row, j + HC_MULT]
-                    pre[local_row, j] = 1.0 / (1.0 + T.exp(-(coef0 * inv * scales[0] + bases[j]))) + hc_pre_eps
-                    new_post_mix[first_row + local_row, j] = hc_post_scale / (
-                        1.0 + T.exp(-(coef1 * inv * scales[1] + bases[j + HC_MULT]))
-                    )
-        T.sync_threads()
-    # Finish the last two Post rows directly from the two live slots.
-    # Refilling the even slot overlaps processing the last odd row.
-    compute_epilogue_row(x2, h_in, gamma, pre, rms_norm_eps, count - 2, wave)
-    T.copy(new_residual[wave, first_row - wave * new_residual.shape[1], :, :], x2[wave % 2, :, :])
-    compute_epilogue_row(residual_odd, h_in, gamma, pre, rms_norm_eps, count - 1, wave)
-    T.copy(h_in, y[first_row + count - 2 : first_row + count, :])
-    for pair in T.Serial(count // 2 - 1):
-        local_row = pair * 2
-        row = first_row + local_row
-        T.copy(new_residual[wave, row + 1 - wave * new_residual.shape[1], :, :], residual_odd[wave % 2, :, :])
-        compute_epilogue_row(x2, h_in, gamma, pre, rms_norm_eps, local_row, wave)
-        local_row = pair * 2 + 1
-        row = first_row + local_row
-        if pair + 1 < count // 2 - 1:
-            T.copy(new_residual[wave, row + 1 - wave * new_residual.shape[1], :, :], x2[wave % 2, :, :])
-        compute_epilogue_row(residual_odd, h_in, gamma, pre, rms_norm_eps, local_row, wave)
-        T.copy(h_in, y[row - 1 : row + 1, :])
-
-
-def full_grid_program(waves: int, low: int, sinkhorn_iters: int):
-    tokens = T.dynamic("tokens")
-    grid = T.dynamic("grid")
-
-    @T.prim_func
-    def main(
-        x: T.Tensor((tokens, HIDDEN_SIZE), "bfloat16"),
-        residual: T.Tensor((tokens, HC_MULT, HIDDEN_SIZE), "bfloat16"),
-        post_mix: T.Tensor((tokens, HC_MULT), "float32"),
-        comb_res_mix: T.Tensor((tokens, HC_MULT, HC_MULT), "float32"),
-        fn: T.Tensor((PROJECTION_COLS, REDUCTION_SIZE), "bfloat16"),
-        new_residual: T.Tensor((waves, grid, HC_MULT, HIDDEN_SIZE), "bfloat16"),
-        mix_scales: T.Tensor((3,), "float32"),
-        mix_bases: T.Tensor((PROJECTION_ROWS,), "float32"),
-        norm_weight: T.Tensor((HIDDEN_SIZE,), "float32"),
-        new_post_mix: T.Tensor((tokens, HC_MULT), "float32"),
-        new_comb_res_mix: T.Tensor((tokens, HC_MULT, HC_MULT), "float32"),
-        y: T.Tensor((tokens, HIDDEN_SIZE), "bfloat16"),
-        rms_norm_eps: T.float32,
-        hc_norm_eps: T.float32,
-        hc_pre_eps: T.float32,
-        hc_post_scale: T.float32,
-        sinkhorn_eps: T.float32,
-    ):
-        with T.MixedKernel(CORES, sids=2) as (core, sid):
-            # Each core consumes low or low + STEP rows per grid.
-            # Both vector subcores must have a whole number of row pairs.
-            extra = (grid - low * CORES) // STEP
-            start = core * low + T.min(core, extra) * STEP
-            live = low + (T.min(core + 1, extra) - T.min(core, extra)) * STEP
-            count = live // 2
-            first = start + sid * count
-            final = first + (waves - 1) * grid
-            x_tile = T.alloc_shared((1, HIDDEN_SIZE), "bfloat16")
-            x_odd = T.alloc_shared((1, HIDDEN_SIZE), "bfloat16")
-            residual_tile = T.alloc_shared((2, HC_MULT, HIDDEN_SIZE), "bfloat16")
-            residual_odd = T.alloc_shared((2, HC_MULT, HIDDEN_SIZE), "bfloat16")
-            post = T.alloc_shared((SUB_ROWS, HC_MULT), "float32")
-            post_comb = T.alloc_shared((SUB_ROWS, HC_MULT, HC_MULT), "float32")
-            # Two banks, one even and one odd row per bank.
-            x2 = residual_tile
-            h_in = T.alloc_shared((2, HIDDEN_SIZE), "bfloat16")
-            gamma = T.alloc_shared((HIDDEN_SIZE,), "float32")
-            parts = T.alloc_shared((4, SUB_ROWS, PROJECTION_COLS), "float32")
-            rms_history = T.alloc_shared((3, SUB_ROWS), "float32")
-            pre = T.alloc_shared((SUB_ROWS, HC_MULT), "float32")
-            sink_values = T.alloc_shared((HC_MULT, 64), "float32")
-            sink_output = T.alloc_shared((HC_MULT, 64), "float32")
-            shift_indices = T.alloc_shared((3, 64), "uint32")
-            scales = T.alloc_shared((3,), "float32")
-            bases = T.alloc_shared((PROJECTION_ROWS,), "float32")
-            a_l1 = T.alloc_l1((32, GEMM_K), "bfloat16")
-            b_l1 = T.alloc_l1((PROJECTION_COLS, GEMM_K), "bfloat16")
-            accum = T.alloc_l0c((2, 32, PROJECTION_COLS), "float32")
-            pinned = T.alloc_l1((PERSIST, PROJECTION_COLS, GEMM_K), "bfloat16")
-            T.annotate_buffer_versions({a_l1: 2, b_l1: 3, pinned: 1})
-            # Load each pinned slice once, including all four heads.
-            for slot in T.Serial(PERSIST):
-                for head in T.Unroll(HC_MULT):
-                    T.copy(
-                        fn[
-                            :PROJECTION_ROWS,
-                            head * HIDDEN_SIZE + (slot + OFFSET) * TILE : head * HIDDEN_SIZE
-                            + (slot + OFFSET + 1) * TILE,
-                        ],
-                        pinned[slot, :PROJECTION_ROWS, head * TILE : (head + 1) * TILE],
-                    )
-
-            T.copy(mix_scales, scales)
-            T.copy(mix_bases, bases)
-            T.copy(norm_weight, gamma)
-            with T.SimtVF(threads=128):
-                for lane in T.Parallel(64):
-                    shift_indices[0, lane] = lane // 2 * 2 + (lane + 1) % 2
-                    shift_indices[2, lane] = lane // 4 * 4 + 3 - lane % 4
-                    shift_indices[1, lane] = lane // 4 * 4 + (lane + 2) % 4
-
-            pulse_emit_post_wave(
-                first,
-                count,
-                0,
-                x,
-                residual,
-                post_mix,
-                comb_res_mix,
-                new_residual,
-                x_tile,
-                residual_tile,
-                x_odd,
-                residual_odd,
-                post,
-                post_comb,
-                rms_history,
-            )
-            for wave in T.Serial(waves):
-                project(start, live, new_residual, fn, wave, parts, a_l1, b_l1, accum, pinned)
-                if wave > 0:
-                    pulse_emit_epilogue_wave(
-                        first,
-                        count,
-                        wave - 1,
-                        new_residual,
-                        new_post_mix,
-                        new_comb_res_mix,
-                        y,
-                        rms_norm_eps,
-                        hc_norm_eps,
-                        hc_pre_eps,
-                        hc_post_scale,
-                        x2,
-                        residual_odd,
-                        h_in,
-                        gamma,
-                        parts,
-                        pre,
-                        scales,
-                        bases,
-                        rms_history,
-                        sink_values,
-                    )
-                    pulse_flush(
-                        count,
-                        first,
-                        new_comb_res_mix,
-                        sink_values,
-                        sink_output,
-                        shift_indices,
-                        sinkhorn_eps,
-                        sinkhorn_iters,
-                    )
-                if wave + 1 < waves:
-                    pulse_emit_post_wave(
-                        first + grid,
-                        count,
-                        wave + 1,
-                        x,
-                        residual,
-                        post_mix,
-                        comb_res_mix,
-                        new_residual,
-                        x_tile,
-                        residual_tile,
-                        x_odd,
-                        residual_odd,
-                        post,
-                        post_comb,
-                        rms_history,
-                    )
-            pulse_emit_epilogue_wave(
-                final,
-                count,
-                waves - 1,
-                new_residual,
-                new_post_mix,
-                new_comb_res_mix,
-                y,
-                rms_norm_eps,
-                hc_norm_eps,
-                hc_pre_eps,
-                hc_post_scale,
-                x2,
-                residual_odd,
-                h_in,
-                gamma,
-                parts,
-                pre,
-                scales,
-                bases,
-                rms_history,
-                sink_values,
-            )
-            pulse_flush(
-                count, final, new_comb_res_mix, sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters
-            )
 
     return main
