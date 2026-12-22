@@ -35,15 +35,52 @@ class TestMegaMHC(unittest.TestCase):
         keys = mhc.MegaMHC().get_warmup_keys([1, 2, 24, 25, 289, 1808, 1984])
         self.assertEqual(set(keys), {("split", (12, 16, 1)), ("row", (12, 4, 1)), ("dynamic", (2, 28))})
 
-    def test_capture_miss_never_compiles(self):
+    @patch.object(mhc, "_fused_cann", return_value=None)
+    def test_warmup_sizes(self, fused):
+        config = Mock()
+        config.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8]
+        config.compilation_config.compile_sizes = [512, 1024, "cudagraph_capture_sizes"]
+        config.parallel_config.tensor_parallel_size = 8
+        config.scheduler_config.max_num_batched_tokens = 1024
+        self.assertEqual(mhc.warmup_sizes(config), [1, 2, 4, 8, 64, 128, 512, 1024])
+        config.compilation_config.cudagraph_capture_sizes = None
+        config.compilation_config.compile_sizes = None
+        self.assertEqual(mhc.warmup_sizes(config), [128, 1024])
+        fused.return_value = Mock()
+        config.compilation_config.cudagraph_capture_sizes = [1, 8]
+        self.assertEqual(mhc.warmup_sizes(config), [1, 8])
+        config.compilation_config.compile_sizes = [1024]
+        self.assertEqual(mhc.warmup_sizes(config), [1, 8, 128, 1024])
+
+    def test_fused_fallback_uses_original_projection(self):
+        x, r, p, c, fn, scale, base, norm, weight, packed, gamma = [torch.empty(1) for _ in range(11)]
+        x, r = x.bfloat16(), r.bfloat16()
+        eps = 1e-5, 1e-5, 1e-6
+        with (
+            patch.object(mhc, "eligible") as eligible,
+            patch.object(mhc, "kernel") as kernel,
+            patch.object(mhc, "_fused_cann") as fused,
+        ):
+            kernel.return_value.executor.return_value = None
+            result = mhc._mega_mhc(x, r, p, c, fn, scale, base, norm, weight, packed, gamma, *eps)
+            fused.return_value.assert_called_once_with(x, r, p, c, fn, scale, base, gamma, 4, 20, *eps, 2.0)
+            self.assertIs(result, fused.return_value.return_value)
+            eligible.assert_not_called()
+
+    def test_runtime_only_uses_warmed_keys(self):
         kernel = mhc.MegaMHC()
         with (
             patch.object(kernel, "_check_device"),
             patch.object(torch, "npu", create=True) as npu,
             patch.object(kernel, "compile") as compile_fn,
         ):
-            npu.is_current_stream_capturing.return_value = True
-            self.assertIsNone(kernel.executor(select(64)))
+            plan = select(1)
+            programs = (Mock(), Mock())
+            kernel._compiled_cache[plan.kernel, plan.args] = programs
+            for capture in (False, True):
+                npu.is_current_stream_capturing.return_value = capture
+                self.assertIsNone(kernel.executor(select(64)))
+                self.assertIs(kernel.executor(select(8)), programs)
             compile_fn.assert_not_called()
 
     def test_pack_and_reload(self):

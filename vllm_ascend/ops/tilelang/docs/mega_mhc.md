@@ -35,15 +35,22 @@ There are no performance claims for 950PR.
 The [schedule](../mega_mhc/schedule.py) uses the local T after sequence sharding.
 Rows 1 through 288 share split-K or row projections and an epilogue.
 Larger qualified shapes use bounded mixed Cube/Vector programs with statically
-scheduled waves or dynamic planes. Other sizes and capture-time cache misses
-use the native Post, Pre and RMSNorm path. The mixed kernels stage results
+scheduled waves or dynamic planes. Cache misses use fused CANN MegaMhc
+when the plugin exposes the binding and confirms availability for eligible
+inputs. Otherwise they use native Post, Pre and RMSNorm. The mixed kernels stage results
 in shared buffers or a projection workspace. One FP32 scratch allocation per
 workspace lane is reused in stream order. Outputs have independent storage.
 
 The BF16 projection rounds FP32 weights. Expect numerical differences.
 Compare real model outputs independently from operator tolerances.
-Warmup registers graph sizes and per-rank sizes. Explicit PrimFuncs compile
-through TVM FFI outside capture and share the worker cache with inference.
+Startup registers graph capture sizes, integer `compile_sizes` and their
+per-rank sizes. Without fused CANN, the scheduler's `max_num_batched_tokens`
+and its per-rank size are included too. The worker deduplicates
+specializations and compiles them through TVM FFI before graph capture.
+For example, explicitly compiling 1024 on TP8 registers 1024 and 128. Include
+other frequent prefill sizes in `compile_sizes` if the extra startup cost
+is acceptable. Eager and captured requests only read the worker cache.
+With JIT warmup disabled, cold keys stay on the native path.
 
 ## Test Cases
 

@@ -51,8 +51,9 @@ def test_mega_mhc(tokens):
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
-        check(mega_mhc(*args))
         plan = select(tokens)
+        kernel(device).compile((plan.kernel, plan.args))
+        check(mega_mhc(*args))
         assert (plan.kernel, plan.args) in kernel(device)._compiled_cache
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=stream):
