@@ -25,13 +25,28 @@ _PACKED_INPUTS_KEY = "glm53_flash_fused_kda_inputs"
 _MAX_BATCH = 10
 _MAX_MTP_GRAPH_BATCH = 100
 _MAX_VERIFY_TOKENS = 8
+_GLM_MERGED_PROJECTION_WIDTH = 24896
+_GLM_QKV_BETA_WIDTH = 24640
 
 
-def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group=None, graph_batch=0, graph_rows=None):
+def bind_recurrent(
+    compute,
+    B,
+    L,
+    H,
+    D,
+    *,
+    paged,
+    records_by_request,
+    conv_group=None,
+    graph_batch=0,
+    graph_rows=None,
+    projected_width=None,
+):
     """Define the standalone and request-ordered TileLang signatures."""
     import tilelang.ascend.language as T
 
-    pitch = 3 * H * D + H + 2 * D
+    pitch = projected_width if projected_width is not None else 3 * H * D + H + 2 * D
     rows = B * L if graph_rows is None else graph_rows
     gate_shape = (rows, H * D)
     cs_shape: tuple[object, ...]
@@ -569,10 +584,11 @@ def kda_verify_program(
         conv_group=conv_row if strided_history else None,
         graph_batch=graph_batch,
         graph_rows=graph_rows,
+        projected_width=getattr(c, "projected_width", None),
     )
 
 
-def kda_sequence_program(eps, lower_bound, layout, history_capacity):
+def kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_width=_GLM_MERGED_PROJECTION_WIDTH):
     """Stream packed requests through a head-local VK state, including graph replay."""
     import tilelang.ascend.language as T
 
@@ -584,7 +600,7 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
 
     @T.prim_func
     def main(
-        P: T.Tensor((rows, 24896), "bfloat16"),
+        P: T.Tensor((rows, projected_width), "bfloat16"),
         F: T.Tensor((rows, 8192), "bfloat16"),
         G: T.Tensor((rows, 8192), "bfloat16"),
         CW: T.Tensor((heads, 3, 4, dim), "bfloat16"),
@@ -795,8 +811,8 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity):
 
 
 @lru_cache(maxsize=128)
-def compile_sequence(eps, lower_bound, layout, history_capacity):
-    return _compile(kda_sequence_program(eps, lower_bound, layout, history_capacity))
+def compile_sequence(eps, lower_bound, layout, history_capacity, projected_width=_GLM_MERGED_PROJECTION_WIDTH):
+    return _compile(kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_width))
 
 
 def _compile(program):
@@ -820,6 +836,7 @@ def compile_verify(
     graph_batch=0,
     history_capacity=0,
     direct_mtp_records=False,
+    projected_width=_GLM_MERGED_PROJECTION_WIDTH,
 ):
     config = SimpleNamespace(
         eps=eps,
@@ -828,6 +845,7 @@ def compile_verify(
         graph_batch=graph_batch,
         history_capacity=history_capacity,
         direct_mtp_records=direct_mtp_records,
+        projected_width=projected_width,
         tokens=tokens,
         heads=64,
         hidden=4096,
@@ -859,7 +877,11 @@ class FusedKDAVerify:
     Request-ordered records include BF16 decay and normalized-key commit caches.
     """
 
+    projected_width = _GLM_MERGED_PROJECTION_WIDTH
+
     def __init__(self, layer, *, records_by_request=False):
+        if getattr(layer, "projection_tp", None) is not None:
+            self.projected_width = _GLM_QKV_BETA_WIDTH
         if records_by_request:
             conv, state = layer.kv_cache
             records = layer.recoverssm_records
@@ -952,7 +974,7 @@ class FusedKDAVerify:
                 current.copy_(value)
 
     def sequence_kernel(self):
-        return compile_sequence(*self.config, self.tokens_capacity)
+        return compile_sequence(*self.config, self.tokens_capacity, self.projected_width)
 
     def run_sequences(self, projected, f_gate, g_gate, table, out):
         self.sequence_kernel()(
@@ -1015,8 +1037,8 @@ class FusedKDAVerify:
         return device.type == "npu" and get_current_hardware_profile().supports(HardwareCapability.TILELANG_KDA_VERIFY)
 
     def __call__(self, projected, f_gate, g_gate, metadata, out):
-        if projected.ndim != 2 or projected.shape[1] != 24896:
-            raise ValueError("Expected merged QKV, beta, and low-rank gate projections with width 24896")
+        if projected.ndim != 2 or projected.shape[1] != self.projected_width:
+            raise ValueError(f"Expected packed QKV and beta projections with width {self.projected_width}")
         rows = projected.shape[0]
         if any(t.shape != (rows, 8192) for t in (f_gate, g_gate, out)):
             raise ValueError("Expected projected gates and output with shape [rows, 8192]")
@@ -1090,6 +1112,7 @@ class FusedKDAVerify:
             records_by_request=self._records_by_request,
             strided_history=strided_history,
             direct_mtp_records=direct_mtp_records,
+            projected_width=self.projected_width,
             **(
                 {
                     "graph_batch": None if shared_mtp or batch > _MAX_BATCH else batch,
@@ -1203,7 +1226,6 @@ def supports_fused_kda(layer, config: VllmConfig) -> bool:
         and get_current_hardware_profile().supports(HardwareCapability.TILELANG_KDA_VERIFY)
         and layer.use_recoverssm
         and layer.tp_size == layer.pcp_size == 1
-        and layer.projection_tp is None
         and (layer.hidden_size, layer.num_heads, layer.head_dim, layer.conv_size) == (4096, 64, 128, 4)
         and config.lora_config is None
     )
@@ -1236,8 +1258,10 @@ def try_fused_kda(
         return False
     rows = projected.shape[0]
     conv, state = layer.kv_cache
+    projection_tp = getattr(layer, "projection_tp", None) is not None
+    projected_width = _GLM_QKV_BETA_WIDTH if projection_tp else _GLM_MERGED_PROJECTION_WIDTH
     if (
-        projected.shape != (rows, 24896)
+        projected.shape != (rows, projected_width)
         or f_gate.shape != (1, rows, 64, 128)
         or g_gate.shape != (rows, 64, 128)
         or out.shape != (1, rows, 64, 128)
@@ -1285,7 +1309,10 @@ def try_fused_kda(
     else:
         verify(projected, f_gate.view(rows, -1), g_gate.view(rows, -1), packed, out.view(rows, -1))
     maybe_save_kv_layer_to_connector(layer.prefix, [])
-    logger.info_once("Fused KDA active on GLM-5.3-Flash decode.")
+    if projection_tp:
+        logger.info_once("Fused KDA active on GLM-5.3-Flash decode with QKV IProj TP.")
+    else:
+        logger.info_once("Fused KDA active on GLM-5.3-Flash decode.")
     return True
 
 

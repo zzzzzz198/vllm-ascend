@@ -92,6 +92,7 @@ def test_projected_inputs_and_cache_binding(kda, operator, batch, tokens, record
         direct_mtp_records=(tokens == 6 and batch <= 10)
         or (tokens == 5 and 1 < batch <= 10)
         or (tokens == 8 and batch > 1),
+        projected_width=24896,
     )
     compiler.return_value.assert_called_once()
     args = compiler.return_value.call_args.args
@@ -108,6 +109,22 @@ def test_projected_inputs_and_cache_binding(kda, operator, batch, tokens, record
         operator.kg,
         *caches,
     )
+
+
+def test_compact_qkv_beta_selects_its_kernel_layout(kda, operator):
+    operator.projected_width = 24640
+    operator._record_capacity = 1
+    operator._commit_caches = ()
+    projected, f_gate, g_gate, metadata, out = inputs(6, 1)
+    with pytest.raises(ValueError, match="width 24640"):
+        operator(projected, f_gate, g_gate, metadata, out)
+    projected = projected.new_empty((6, 24640))
+    with patch.object(kda, "compile_verify") as verify:
+        assert operator(projected, f_gate, g_gate, metadata, out) is out
+    assert verify.call_args.kwargs["projected_width"] == 24640
+    with patch.object(kda, "compile_sequence") as sequence:
+        operator.sequence_kernel()
+    sequence.assert_called_once_with(*operator.config, operator.tokens_capacity, 24640)
 
 
 @pytest.mark.parametrize(

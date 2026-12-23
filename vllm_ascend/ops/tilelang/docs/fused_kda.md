@@ -38,7 +38,10 @@ page, checkpoint page and accepted prefix length for each request.
 The standalone binding supports uniform windows of 1–16 tokens within the
 allocated cache capacity. Serving uses the A5 hardware profile, BF16
 activations, a BF16 convolution cache, an FP32 VK checkpoint and GLM ReplaySSM.
-It requires 64 heads of width 128, TP=PCP=1 and no LoRA or projection TP.
+It requires 64 heads of width 128, TP=PCP=1 and no LoRA. With fine-grained QKV
+input projection TP, the request owner packs the restored Q/K/V and raw beta
+into a contiguous `[N, 24640]` BF16 buffer. The two expanded gates retain their
+original shapes, and the owner keeps the recurrent state and commit records.
 
 ## Decode and ACL Graph
 

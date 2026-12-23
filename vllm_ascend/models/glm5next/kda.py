@@ -712,6 +712,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 return None
             qkv, g1, beta, g2 = projections
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
+            if getattr(self, "_enable_fused_kda", False) and getattr(attn_metadata, "num_prefills", None) == 0:
+                # The exchange has restored all heads on the request owner.
+                projected = torch.cat((qkv, beta.squeeze(0)), dim=-1)
         else:
             if pcp_context is not None:
                 assert pcp_context.padded_gather_idx is not None

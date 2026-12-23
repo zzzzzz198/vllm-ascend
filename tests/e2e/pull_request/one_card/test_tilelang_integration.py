@@ -470,9 +470,21 @@ def test_fused_kda_matches_native_with_distinct_cache_pages(batch, tokens):
         check_replay()
 
 
-@pytest.mark.parametrize(("batch", "tokens"), [(1, 2), (3, 2), (2, 6), (8, 6), (10, 8), (11, 6), (100, 8)])
+@pytest.mark.parametrize(
+    ("batch", "tokens", "projection_tp"),
+    [
+        (1, 2, False),
+        (3, 2, False),
+        (2, 6, False),
+        (8, 6, False),
+        (10, 8, False),
+        (11, 6, False),
+        (100, 8, False),
+        (11, 6, True),
+    ],
+)
 @torch.inference_mode()
-def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
+def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens, projection_tp):
     from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
@@ -521,6 +533,18 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
         ("g_b_proj", "w_g"),
     ):
         setattr(layer, name, lambda x, weight=inputs[key]: (F.linear(x, weight), None))
+    if projection_tp:
+
+        def project(owner, hidden):
+            projected = owner.in_proj_qkvbfg_a(hidden)[0]
+            qkv, beta, f_input, g_input = projected.split(
+                (3 * config.heads * config.dim, config.heads, config.dim, config.dim), dim=-1
+            )
+            f_gate = owner.f_b_proj(f_input)[0].reshape(1, -1, config.heads, config.dim)
+            g_gate = owner.g_b_proj(g_input)[0].reshape(-1, config.heads, config.dim)
+            return qkv, f_gate, beta.unsqueeze(0), g_gate
+
+        layer.projection_tp = SimpleNamespace(project=project)
     metadata = object.__new__(GDNAttentionMetadata)
     for name, value in dict(
         num_prefills=0,
@@ -600,9 +624,11 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
     torch.testing.assert_close(conv.index_select(0, conv_ids[live:].long()), native.cs_base[1 + live :], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("length", [3, 17, 63, 64, 65, 129, 257, 1024])
+@pytest.mark.parametrize(
+    ("length", "projection_tp"), [(n, False) for n in (3, 17, 63, 64, 65, 129, 257, 1024)] + [(65, True)]
+)
 @torch.inference_mode()
-def test_fused_kda_sequence_replay(monkeypatch, length):
+def test_fused_kda_sequence_replay(monkeypatch, length, projection_tp):
     """Replay a captured serving dispatch with new offsets, pages and cache ownership."""
     from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -623,7 +649,7 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
     def ids(values):
         return torch.tensor(values, dtype=torch.int32, device="npu")
 
-    p, f, g = rand(rows, 24896), rand(1, rows, h, d), rand(rows, h, d)
+    p, f, g = rand(rows, 3 * h * d + h + (0 if projection_tp else 2 * d)), rand(1, rows, h, d), rand(rows, h, d)
     out = torch.empty_like(f)
     conv = rand(4, capacity + 2, 3 * h * d)
     state = rand(4, h, d, d, dtype=torch.float32)
@@ -637,6 +663,7 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
     )
     layer = SimpleNamespace(
         prefix="kda",
+        projection_tp=object() if projection_tp else None,
         kv_cache=(conv, state),
         recoverssm_records=records,
         _fused_kda_binding=None,
