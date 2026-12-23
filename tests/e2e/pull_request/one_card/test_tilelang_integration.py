@@ -267,7 +267,7 @@ def make_inputs(c: KDAConfig, device: str = "cpu", seed: int = 7) -> dict[str, t
 class NativeKDAReference:
     """Run each native stage independently and retain its output and cache state."""
 
-    def __init__(self, c: KDAConfig, inputs: dict[str, torch.Tensor]):
+    def __init__(self, c: KDAConfig, inputs: dict[str, torch.Tensor], *, commit_dtype: torch.dtype = torch.bfloat16):
         from fla_npu.ops.ascendc import causal_conv1d_update
 
         from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
@@ -285,6 +285,8 @@ class NativeKDAReference:
         self.state[1:] = inputs["state"]
         self.correction = torch.empty((b + 1, h, tokens, d), device="npu", dtype=torch.float32)
         self.kg = torch.empty((b + 1, h, tokens, 2 * d), device="npu", dtype=torch.bfloat16)
+        self.decay = self.kg.new_empty((b + 1, h, tokens, d), dtype=commit_dtype)
+        self.normalized_key = torch.empty_like(self.decay)
         self.starts = torch.arange(b + 1, device="npu", dtype=torch.int32) * tokens
         self.indices = torch.arange(1, b + 1, device="npu", dtype=torch.int32)
         self.accepted = torch.ones((b,), device="npu", dtype=torch.int32)
@@ -334,6 +336,8 @@ class NativeKDAReference:
             self.indices,
             tokens,
             out=self.core,
+            decay_cache=self.decay,
+            normalized_key_cache=self.normalized_key,
         )
         norm = self.norm(core, g2, i["norm_w"], None, activation="sigmoid", eps=c.eps, out=self.normalized)
         output = F.linear(norm.reshape(b * tokens, h * d), i["w_o"])
@@ -434,7 +438,7 @@ def test_fused_kda_matches_native_with_distinct_cache_pages(batch, tokens):
                 # The native reference stores records in request order. FusedKDAVerify
                 # stores the same records on the explicitly supplied checkpoint pages.
                 "correction": relative_error(correction[1:, :, :tokens], native.correction[:batch]),
-                "kg": relative_error(kg[1:, :, :tokens], native.kg[:batch]),
+                "kg": relative_error(kg[1:, :, :tokens, : config.dim], native.kg[:batch, :, :, : config.dim]),
             }
         )
         torch.testing.assert_close(layer.kv_cache[1], checkpoint, rtol=0, atol=0)
@@ -494,7 +498,8 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens, projec
     torch.npu.set_device(0)
     config = KDAConfig(batch=batch, tokens=tokens)
     inputs = make_inputs(config, device="npu", seed=2026)
-    native = NativeKDAReference(config, inputs)
+    commit_dtype = torch.float32 if projection_tp else torch.bfloat16
+    native = NativeKDAReference(config, inputs, commit_dtype=commit_dtype)
     native.accepted.copy_(torch.arange(batch, device="npu") % tokens + 1)
     expected = native()
     conv_ids = native.indices.flip((0,))
@@ -503,7 +508,6 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens, projec
     checkpoint = native.state.clone()
     # Reserve an unused request and token slot to check the commit-cache stride.
     record_shape = (batch + 1, config.heads, tokens + 1, config.dim)
-    commit_dtype = torch.float32 if projection_tp else torch.bfloat16
     records = SimpleNamespace(
         correction=native.correction.new_full(record_shape, float("nan")),
         key_gate=native.kg.new_full((*record_shape[:-1], 2 * config.dim), float("nan")),
@@ -579,18 +583,15 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens, projec
     assert relative_error(output, expected) < 0.012
     assert relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]) < 0.003
     assert relative_error(records.correction[:batch, :, :tokens], native.correction[:batch]) < 0.003
-    assert relative_error(records.key_gate[:batch, :, :tokens], native.kg[:batch]) < 0.003
-    torch.testing.assert_close(checkpoint, native.state, rtol=0, atol=0)
-    key, raw_gate = records.key_gate[:batch, :, :tokens].float().chunk(2, dim=-1)
-    norm_squared = (key * key).sum(dim=-1, keepdim=True)
-    key = key * torch.rsqrt(torch.where(norm_squared > 0, norm_squared, 1.0))
-    a = inputs["a_log"].exp().view(1, -1, 1, 1)
-    bias = inputs["dt_bias"].view(1, config.heads, 1, config.dim)
-    decay = (config.lower_bound * torch.sigmoid(a * (raw_gate + bias))).exp()
-    torch.testing.assert_close(
-        records.normalized_key_cache[:batch, :, :tokens], key.to(commit_dtype), rtol=0.01, atol=0.0001
+    assert (
+        relative_error(records.key_gate[:batch, :, :tokens, : config.dim], native.kg[:batch, :, :, : config.dim])
+        < 0.003
     )
-    torch.testing.assert_close(records.decay_cache[:batch, :, :tokens], decay.to(commit_dtype), rtol=0.01, atol=0.0001)
+    torch.testing.assert_close(checkpoint, native.state, rtol=0, atol=0)
+    torch.testing.assert_close(
+        records.normalized_key_cache[:batch, :, :tokens], native.normalized_key[:batch], rtol=0.01, atol=0.0001
+    )
+    torch.testing.assert_close(records.decay_cache[:batch, :, :tokens], native.decay[:batch], rtol=0.01, atol=0.0001)
     for cache in (records.correction, records.key_gate, records.normalized_key_cache, records.decay_cache):
         assert cache[batch:].isnan().all().item()
         assert cache[:batch, :, tokens:].isnan().all().item()
@@ -779,11 +780,13 @@ def test_fused_kda_sequence_replay(monkeypatch, length, projection_tp):
         assert relative_error(state[sp], expected_state[sp]) < 0.015
         untouched = [i for i in range(4) if i != sp]
         torch.testing.assert_close(state[untouched], before[1][untouched], rtol=0, atol=0)
-        for actual, reference, saved in zip(vars(records).values(), (correction, kg, decay, key), before[2:]):
+        for (name, actual), reference, saved in zip(vars(records).items(), (correction, kg, decay, key), before[2:]):
             torch.testing.assert_close(actual[1:], saved[1:], rtol=0, atol=0)
             torch.testing.assert_close(actual[0, :, verify_len:], saved[0, :, verify_len:], rtol=0, atol=0)
             if verify_len:
-                assert relative_error(actual[0, :, :verify_len], reference[0, :, :verify_len]) < 0.004
+                # Native verify writes only the key half of the legacy key/gate buffer.
+                width = d if name == "key_gate" else actual.size(-1)
+                assert relative_error(actual[0, :, :verify_len, :width], reference[0, :, :verify_len, :width]) < 0.004
 
     check(1, 2, True, True, 1, 3)
     context.cudagraph_runtime_mode = CUDAGraphMode.FULL
