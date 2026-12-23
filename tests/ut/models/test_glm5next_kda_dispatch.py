@@ -86,6 +86,8 @@ def test_fused_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, eligible, 
     layer.prefix = "kda"
     layer._enable_fused_kda = True
     layer.projection_tp = None
+    layer.pcp_size = 1
+    layer._needs_output_buffer = needs_output_buffer
     layer.local_num_heads = 2
     layer.head_dim = 2
     layer.local_projection_size = 4
@@ -119,15 +121,10 @@ def test_fused_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, eligible, 
         return eligible
 
     monkeypatch.setattr(model_kda, "try_fused_kda", fast)
-    output_buffer = torch.zeros_like(hidden) if needs_output_buffer else None
-    result = layer._forward(hidden, output_buffer)
-    if needs_output_buffer:
-        assert result is None
+    result = layer(hidden, torch.arange(hidden.size(0)))
     assert events == ["in", "f", "g", "core", "out"]
     assert layer._forward_core.call_count == layer.o_norm.call_count == int(not eligible)
-    torch.testing.assert_close(
-        output_buffer if needs_output_buffer else result, torch.full_like(hidden, 4 if eligible else 8)
-    )
+    torch.testing.assert_close(result, torch.full_like(hidden, 4 if eligible else 8))
 
 
 def test_fused_kda_graph_warmup_without_metadata():
