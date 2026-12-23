@@ -503,11 +503,12 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens, projec
     checkpoint = native.state.clone()
     # Reserve an unused request and token slot to check the commit-cache stride.
     record_shape = (batch + 1, config.heads, tokens + 1, config.dim)
+    commit_dtype = torch.float32 if projection_tp else torch.bfloat16
     records = SimpleNamespace(
         correction=native.correction.new_full(record_shape, float("nan")),
         key_gate=native.kg.new_full((*record_shape[:-1], 2 * config.dim), float("nan")),
-        decay_cache=native.kg.new_full(record_shape, float("nan")),
-        normalized_key_cache=native.kg.new_full(record_shape, float("nan")),
+        decay_cache=native.kg.new_full(record_shape, float("nan"), dtype=commit_dtype),
+        normalized_key_cache=native.kg.new_full(record_shape, float("nan"), dtype=commit_dtype),
     )
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
@@ -586,8 +587,10 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens, projec
     a = inputs["a_log"].exp().view(1, -1, 1, 1)
     bias = inputs["dt_bias"].view(1, config.heads, 1, config.dim)
     decay = (config.lower_bound * torch.sigmoid(a * (raw_gate + bias))).exp()
-    torch.testing.assert_close(records.normalized_key_cache[:batch, :, :tokens], key.bfloat16(), rtol=0.01, atol=0.0001)
-    torch.testing.assert_close(records.decay_cache[:batch, :, :tokens], decay.bfloat16(), rtol=0.01, atol=0.0001)
+    torch.testing.assert_close(
+        records.normalized_key_cache[:batch, :, :tokens], key.to(commit_dtype), rtol=0.01, atol=0.0001
+    )
+    torch.testing.assert_close(records.decay_cache[:batch, :, :tokens], decay.to(commit_dtype), rtol=0.01, atol=0.0001)
     for cache in (records.correction, records.key_gate, records.normalized_key_cache, records.decay_cache):
         assert cache[batch:].isnan().all().item()
         assert cache[:batch, :, tokens:].isnan().all().item()
@@ -655,11 +658,12 @@ def test_fused_kda_sequence_replay(monkeypatch, length, projection_tp):
     state = rand(4, h, d, d, dtype=torch.float32)
     cw = rand(4, 3 * h * d)
     record_shape = (3, h, capacity, d)
+    commit_dtype = torch.float32 if projection_tp else torch.bfloat16
     records = SimpleNamespace(
         correction=rand(*record_shape, dtype=torch.float32),
         key_gate=rand(3, h, capacity, 2 * d),
-        decay_cache=rand(*record_shape),
-        normalized_key_cache=rand(*record_shape),
+        decay_cache=rand(*record_shape, dtype=commit_dtype),
+        normalized_key_cache=rand(*record_shape, dtype=commit_dtype),
     )
     layer = SimpleNamespace(
         prefix="kda",

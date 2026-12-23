@@ -42,6 +42,7 @@ def bind_recurrent(
     graph_batch=0,
     graph_rows=None,
     projected_width=None,
+    commit_dtype="bfloat16",
 ):
     """Define the standalone and request-ordered TileLang signatures."""
     import tilelang.ascend.language as T
@@ -84,8 +85,8 @@ def bind_recurrent(
             Y: T.Tensor((B * L, H * D), "bfloat16"),  # type: ignore[valid-type]
             Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
             KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
-            CommitDecay: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
-            CommitKey: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
+            CommitDecay: T.Tensor(commit_shape, commit_dtype),  # type: ignore[valid-type]
+            CommitKey: T.Tensor(commit_shape, commit_dtype),  # type: ignore[valid-type]
         ):
             compute(P, FGate, GGate, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, CommitDecay, CommitKey)
 
@@ -129,6 +130,7 @@ def kda_verify_program(
     single_wave = c.batch == 1
     vector_checkpoint = getattr(c, "vector_checkpoint", False)
     records_by_request = getattr(c, "records_by_request", False)
+    commit_dtype = getattr(c, "commit_dtype", "bfloat16")
     direct_mtp_records = getattr(c, "direct_mtp_records", False)
     graph_batch = getattr(c, "graph_batch", 0)
     B, L, H, D = graph_batch or T.dynamic("B"), c.tokens, c.heads, c.dim
@@ -227,7 +229,7 @@ def kda_verify_program(
             if not direct_mtp_records:
                 kg = T.alloc_shared((L, 2 * D), "bfloat16")
             if paged and records_by_request:
-                commit_values = T.alloc_shared((2, L, D), "bfloat16")
+                commit_values = T.alloc_shared((2, L, D), commit_dtype)
             y = T.alloc_shared((L, D), "bfloat16")
             T.copy(NW, nw)
             # Each core owns a fixed head pair across all batch items.
@@ -358,9 +360,14 @@ def kda_verify_program(
                                 decay_value = T.simd.vexp(gate, precision=sfu_precision)
                                 T.simd.vsts(decay[t, j * 64], decay_value)
                                 if paged and records_by_request:
-                                    T.simd.vsts(
-                                        commit_values[0, t, j * 64], T.simd.vcvt(decay_value, "bfloat16"), dist="PK_B32"
-                                    )
+                                    if commit_dtype == "float32":
+                                        T.simd.vsts(commit_values[0, t, j * 64], decay_value)
+                                    else:
+                                        T.simd.vsts(
+                                            commit_values[0, t, j * 64],
+                                            T.simd.vcvt(decay_value, "bfloat16"),
+                                            dist="PK_B32",
+                                        )
                                 running[j] = T.simd.vmul(running[j], decay_value)
                             for q in T.Serial(2):
                                 c0 = T.simd.vcvt(T.simd.vld(conv[q, t, 0], dist="UNPK_B16"), "float32")
@@ -373,19 +380,21 @@ def kda_verify_program(
                                     one, T.simd.vsqrt(safe, precision=sfu_precision), precision=sfu_precision
                                 )
                                 scale = T.simd.vmuls(inv, T.if_then_else(q == 0, T.float32(D**-0.5), T.float32(1)))
-                                T.simd.vsts(knq[q, t, 0], T.simd.vmul(c0, scale))
-                                T.simd.vsts(knq[q, t, 64], T.simd.vmul(c1, scale))
+                                normalized0 = T.simd.vmul(c0, scale)
+                                normalized1 = T.simd.vmul(c1, scale)
+                                T.simd.vsts(knq[q, t, 0], normalized0)
+                                T.simd.vsts(knq[q, t, 64], normalized1)
                                 if paged and records_by_request and q == 1:
-                                    T.simd.vsts(
-                                        commit_values[1, t, 0],
-                                        T.simd.vcvt(T.simd.vmul(c0, scale), "bfloat16"),
-                                        dist="PK_B32",
-                                    )
-                                    T.simd.vsts(
-                                        commit_values[1, t, 64],
-                                        T.simd.vcvt(T.simd.vmul(c1, scale), "bfloat16"),
-                                        dist="PK_B32",
-                                    )
+                                    if commit_dtype == "float32":
+                                        T.simd.vsts(commit_values[1, t, 0], normalized0)
+                                        T.simd.vsts(commit_values[1, t, 64], normalized1)
+                                    else:
+                                        T.simd.vsts(
+                                            commit_values[1, t, 0], T.simd.vcvt(normalized0, "bfloat16"), dist="PK_B32"
+                                        )
+                                        T.simd.vsts(
+                                            commit_values[1, t, 64], T.simd.vcvt(normalized1, "bfloat16"), dist="PK_B32"
+                                        )
                                 if precompute_keys and q == 1:
                                     T.simd.vsts(
                                         adjk[t, 0],
@@ -585,10 +594,13 @@ def kda_verify_program(
         graph_batch=graph_batch,
         graph_rows=graph_rows,
         projected_width=getattr(c, "projected_width", None),
+        commit_dtype=commit_dtype,
     )
 
 
-def kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_width=_GLM_MERGED_PROJECTION_WIDTH):
+def kda_sequence_program(
+    eps, lower_bound, layout, history_capacity, projected_width=_GLM_MERGED_PROJECTION_WIDTH, commit_dtype="bfloat16"
+):
     """Stream packed requests through a head-local VK state, including graph replay."""
     import tilelang.ascend.language as T
 
@@ -613,8 +625,8 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_w
         Y: T.Tensor((rows, 8192), "bfloat16"),
         Correction: T.Tensor((corr_rows, dim), "float32"),
         KG: T.Tensor((kg_rows, 2 * dim), "bfloat16"),
-        CommitDecay: T.Tensor((kg_rows, dim), "bfloat16"),
-        CommitKey: T.Tensor((kg_rows, dim), "bfloat16"),
+        CommitDecay: T.Tensor((kg_rows, dim), commit_dtype),
+        CommitKey: T.Tensor((kg_rows, dim), commit_dtype),
     ):
         with T.Kernel(heads) as h:
             state = T.alloc_shared((dim, dim), "float32")
@@ -630,7 +642,7 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_w
             delta = T.alloc_shared((dim,), "float32")
             core = T.alloc_shared((dim,), "float32")
             y = T.alloc_shared((dim,), "bfloat16")
-            commit = T.alloc_shared((2, dim), "bfloat16")
+            commit = T.alloc_shared((2, dim), commit_dtype)
             desc = T.alloc_shared((8,), "int32")
             header = T.alloc_shared((8,), "int32")
             T.copy(CW[h, :, :, :], cw)
@@ -745,8 +757,12 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_w
                                 for j in T.unroll(2):
                                     qv[j] = T.simd.vmul(qv[j], qi)
                                     kv[j] = T.simd.vmul(kv[j], ki)
-                                    T.simd.vsts(commit[0, j * 64], T.simd.vcvt(decay[j], "bfloat16"), dist="PK_B32")
-                                    T.simd.vsts(commit[1, j * 64], T.simd.vcvt(kv[j], "bfloat16"), dist="PK_B32")
+                                    if commit_dtype == "float32":
+                                        T.simd.vsts(commit[0, j * 64], decay[j])
+                                        T.simd.vsts(commit[1, j * 64], kv[j])
+                                    else:
+                                        T.simd.vsts(commit[0, j * 64], T.simd.vcvt(decay[j], "bfloat16"), dist="PK_B32")
+                                        T.simd.vsts(commit[1, j * 64], T.simd.vcvt(kv[j], "bfloat16"), dist="PK_B32")
                                 for group in T.serial(dim // 4):
                                     for lane in T.unroll(4):
                                         v = group * 4 + lane
@@ -811,8 +827,10 @@ def kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_w
 
 
 @lru_cache(maxsize=128)
-def compile_sequence(eps, lower_bound, layout, history_capacity, projected_width=_GLM_MERGED_PROJECTION_WIDTH):
-    return _compile(kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_width))
+def compile_sequence(
+    eps, lower_bound, layout, history_capacity, projected_width=_GLM_MERGED_PROJECTION_WIDTH, commit_dtype="bfloat16"
+):
+    return _compile(kda_sequence_program(eps, lower_bound, layout, history_capacity, projected_width, commit_dtype))
 
 
 def _compile(program):
@@ -837,6 +855,7 @@ def compile_verify(
     history_capacity=0,
     direct_mtp_records=False,
     projected_width=_GLM_MERGED_PROJECTION_WIDTH,
+    commit_dtype="bfloat16",
 ):
     config = SimpleNamespace(
         eps=eps,
@@ -846,6 +865,7 @@ def compile_verify(
         history_capacity=history_capacity,
         direct_mtp_records=direct_mtp_records,
         projected_width=projected_width,
+        commit_dtype=commit_dtype,
         tokens=tokens,
         heads=64,
         hidden=4096,
@@ -874,10 +894,11 @@ class FusedKDAVerify:
     metadata contains conv page IDs, checkpoint page IDs, and accepted lengths.
     Each column describes one request. All requests in a call must have the
     same verification length T in [1, 16]. Prepare metadata with the scheduler.
-    Request-ordered records include BF16 decay and normalized-key commit caches.
+    Request-ordered records include BF16 or FP32 decay and normalized-key commit caches.
     """
 
     projected_width = _GLM_MERGED_PROJECTION_WIDTH
+    commit_dtype = "bfloat16"
 
     def __init__(self, layer, *, records_by_request=False):
         if getattr(layer, "projection_tp", None) is not None:
@@ -929,17 +950,21 @@ class FusedKDAVerify:
 
         if records_by_request:
             commit_caches = (records.decay_cache, records.normalized_key_cache)
+            decay_cache, key_cache = commit_caches
             commit_shape = (*kg.shape[:-1], kg.size(-1) // 2)
             # Match the key/gate row numbering and use the same JIT shape parameter.
             if not kg.is_contiguous() or any(
                 cache is None
                 or cache.shape != commit_shape
-                or cache.dtype != torch.bfloat16
+                or cache.dtype not in (torch.bfloat16, torch.float32)
                 or cache.device != kg.device
                 or not cache.is_contiguous()
                 for cache in commit_caches
             ):
                 raise ValueError("Unsupported ReplaySSM commit cache layout")
+            if decay_cache.dtype != key_cache.dtype:
+                raise ValueError("ReplaySSM commit caches must have the same dtype")
+            self.commit_dtype = "float32" if decay_cache.dtype == torch.float32 else "bfloat16"
             self._commit_caches = tuple(flat(cache, commit_shape[-1]) for cache in commit_caches)
 
         self.refresh_weights(layer)
@@ -974,7 +999,7 @@ class FusedKDAVerify:
                 current.copy_(value)
 
     def sequence_kernel(self):
-        return compile_sequence(*self.config, self.tokens_capacity, self.projected_width)
+        return compile_sequence(*self.config, self.tokens_capacity, self.projected_width, self.commit_dtype)
 
     def run_sequences(self, projected, f_gate, g_gate, table, out):
         self.sequence_kernel()(
@@ -1113,6 +1138,7 @@ class FusedKDAVerify:
             strided_history=strided_history,
             direct_mtp_records=direct_mtp_records,
             projected_width=self.projected_width,
+            commit_dtype=self.commit_dtype,
             **(
                 {
                     "graph_batch": None if shared_mtp or batch > _MAX_BATCH else batch,

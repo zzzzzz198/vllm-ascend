@@ -93,6 +93,7 @@ def test_projected_inputs_and_cache_binding(kda, operator, batch, tokens, record
         or (tokens == 5 and 1 < batch <= 10)
         or (tokens == 8 and batch > 1),
         projected_width=24896,
+        commit_dtype="bfloat16",
     )
     compiler.return_value.assert_called_once()
     args = compiler.return_value.call_args.args
@@ -124,7 +125,43 @@ def test_compact_qkv_beta_selects_its_kernel_layout(kda, operator):
     assert verify.call_args.kwargs["projected_width"] == 24640
     with patch.object(kda, "compile_sequence") as sequence:
         operator.sequence_kernel()
-    sequence.assert_called_once_with(*operator.config, operator.tokens_capacity, 24640)
+    sequence.assert_called_once_with(*operator.config, operator.tokens_capacity, 24640, "bfloat16")
+
+
+@pytest.mark.parametrize("commit_dtype", [torch.bfloat16, torch.float32])
+def test_commit_cache_dtype_preserves_kernel_layout(kda, commit_dtype):
+    def empty(shape, dtype):
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    record_shape = (2, 64, 6, 128)
+    records = SimpleNamespace(
+        correction=empty(record_shape, torch.float32),
+        key_gate=empty((2, 64, 6, 256), torch.bfloat16),
+        decay_cache=empty(record_shape, commit_dtype),
+        normalized_key_cache=empty(record_shape, commit_dtype),
+    )
+    layer = SimpleNamespace(
+        kv_cache=(empty((2, 8, 24576), torch.bfloat16), empty((2, 64, 128, 128), torch.float32)),
+        recoverssm_records=records,
+        _conv_state_dim_first=False,
+        o_norm=SimpleNamespace(eps=1e-6),
+        kda_lower_bound=-5,
+    )
+    with patch.object(kda.FusedKDAVerify, "refresh_weights"):
+        bound = kda.FusedKDAVerify(layer, records_by_request=True)
+    expected = str(commit_dtype).removeprefix("torch.")
+    assert all(cache.dtype == commit_dtype for cache in bound._commit_caches)
+    with patch.object(kda, "compile_verify") as verify:
+        bound._uniform_kernel(1, 6, True)
+    assert verify.call_args.kwargs["commit_dtype"] == expected
+    with patch.object(kda, "compile_sequence") as sequence:
+        bound.sequence_kernel()
+    assert sequence.call_args.args[-1] == expected
+    records.normalized_key_cache = records.normalized_key_cache.to(
+        torch.float32 if commit_dtype == torch.bfloat16 else torch.bfloat16
+    )
+    with pytest.raises(ValueError, match="same dtype"):
+        kda.FusedKDAVerify(layer, records_by_request=True)
 
 
 @pytest.mark.parametrize(
