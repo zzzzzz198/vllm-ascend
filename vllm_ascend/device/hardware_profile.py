@@ -246,6 +246,8 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Fuse BF16 KDA convolution, ReplaySSM verification and gated RMSNorm in TileLang.
+    TILELANG_KDA_VERIFY = auto()
 
 
 class WeightFormat(Enum):
@@ -628,6 +630,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.STANDARD_WORKER_PATCHES,
                     HardwareCapability.SWIGLU_OAI_MX_QUANT,
                     HardwareCapability.SUPPORT_TILELANG,
+                    HardwareCapability.TILELANG_KDA_VERIFY,
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,

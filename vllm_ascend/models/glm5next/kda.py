@@ -40,6 +40,7 @@ from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang.fused_kda import supports_fused_kda, try_fused_kda
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -562,6 +563,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        self._enable_fused_kda = supports_fused_kda(self, vllm_config)
+        self._fused_kda_binding = None
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -583,6 +586,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        if self._fused_kda_binding is not None:
+            self._fused_kda_binding[3].refresh_weights(self)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -605,7 +610,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        if self.pcp_size == 1 and self.projection_tp is None:
+        if self.pcp_size == 1 and self.projection_tp is None and not getattr(self, "_enable_fused_kda", False):
             return self._forward_regular_tp(hidden_states)
 
         if self._needs_output_buffer:
@@ -692,11 +697,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # PCP and fine-grained TP also need live metadata for projections and token routing.
     @eager_break_during_capture
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
-        attn_metadata_raw = get_forward_context().attn_metadata
+        context = get_forward_context()
+        attn_metadata_raw = context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
         if pcp_context is not None and not (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
             pcp_context = None
+        projected = None
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -706,10 +713,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 return None
             qkv, g1, beta, g2 = projections
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
+            if getattr(self, "_enable_fused_kda", False) and getattr(attn_metadata, "num_prefills", None) == 0:
+                # The exchange has restored all heads on the request owner.
+                projected = torch.cat((qkv, beta.squeeze(0)), dim=-1)
         else:
             if pcp_context is not None:
                 assert pcp_context.padded_gather_idx is not None
                 qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, pcp_context.hidden_restore_idx)
+            elif getattr(self, "_enable_fused_kda", False):
+                projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+                qkv, g1, beta, g2 = self._finish_input_projection(projected)
             else:
                 qkv, g1, beta, g2 = self._input_projection(hidden_states)
             core_attn_out = torch.empty(
@@ -717,17 +730,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-
-        # The inner break executes inline while the outer break has paused capture.
-        self._forward_core(
-            qkv_proj_states=qkv,
-            g1=g1,
-            beta=beta,
-            core_attn_out=core_attn_out,
-        )
+        fused = projected is not None and try_fused_kda(self, projected, g1, g2, core_attn_out, attn_metadata, context)
+        if not fused:
+            # The inner break executes inline while the outer break has paused capture.
+            self._forward_core(qkv_proj_states=qkv, g1=g1, beta=beta, core_attn_out=core_attn_out)
         return self._output_projection(
             core_attn_out,
-            g2,
+            None if fused else g2,
             local_num_tokens=hidden_states.size(0),
             output_buffer=output_buffer,
             pcp_context=pcp_context,
@@ -736,7 +745,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def _output_projection(
         self,
         core_attn_out: torch.Tensor,
-        g2: torch.Tensor,
+        g2: torch.Tensor | None,
         local_num_tokens: int,
         output_buffer: torch.Tensor | None,
         pcp_context=None,
@@ -744,6 +753,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         """Normalize and project in request order or directly into rank-local output rows."""
         indices: torch.Tensor | slice | None = None
         if pcp_context is not None:
+            assert pcp_context.padded_gather_idx is not None
             if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
                 raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
             # Sharded decodes have one owner, just like prefill chunks. Only
@@ -753,7 +763,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             ):
                 indices = pcp_context.padded_gather_idx
         if (
-            indices is not None
+            g2 is not None
+            and indices is not None
             and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
             and self.o_proj.pcp_group is not None
             and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
@@ -762,7 +773,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out = self.o_norm(core_attn_out, g2, token_indices=pcp_context.padded_gather_idx)
             # Indexed RMSNorm already produced the rows in scatter order.
             indices = slice(None)
-        else:
+        elif g2 is not None:
             core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.squeeze(0).flatten(1)
         if indices is not None:
