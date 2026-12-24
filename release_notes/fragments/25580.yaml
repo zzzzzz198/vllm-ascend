@@ -1,0 +1,5 @@
+pr: 25580
+entries:
+  - category: performance
+    text: GLM-5.3-Flash on Ascend 950 can use TileLang to gather and unpack FP8 KV cache entries on chip during dedicated PCP prefill and pure decode with JIT warmup enabled.
+    hardware: [A5]

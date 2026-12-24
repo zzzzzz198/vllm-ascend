@@ -64,3 +64,6 @@ and resolves per-device kernels without storing them in the context.
 | [gdn_recoverssm/commit.py](gdn_recoverssm/commit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM commit) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/compact.py](gdn_recoverssm/compact.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm.commit` (conv history DMA compaction) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [kimi/kda_recoverssm.py](kimi/kda_recoverssm.py) | [Kimi KDA](../kimi_kda.py) speculative decode | [KDA RecoverSSM Verify](docs/kda_recoverssm.md) |
+| [qsfa_nope.py](qsfa_nope.py) | [AscendSFAImpl](../../attention/sfa_v1.py) for GLM-5.3-Flash prefill and decode | [Packed FP8 QSFA](docs/qsfa_nope.md) |
+| [qsfa_nope_kernel.py](qsfa_nope_kernel.py) | [PackedQsfa](qsfa_nope.py) | [Packed FP8 QSFA](docs/qsfa_nope.md) |
+| [qsfa_nope_common.py](qsfa_nope_common.py) | [QSFA kernel](qsfa_nope_kernel.py) | [Packed FP8 QSFA](docs/qsfa_nope.md) |

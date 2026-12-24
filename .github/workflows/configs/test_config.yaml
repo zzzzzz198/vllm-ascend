@@ -149,6 +149,9 @@ runner_mapping:
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
     default: a5-4
+  # Packed FP8 QSFA requires Ascend 950 TileLang kernels.
+  tests/e2e/pull_request/one_card/test_tilelang_qsfa\.py$:
+    default: a5-4
   tests/e2e/pull_request/one_card/test_tilelang_integration\.py$:
     default: a5-4
   # FP8 MLA decode layout operators require Ascend 950.
