@@ -19,8 +19,10 @@ def _programs(key: Key):
     from . import balanced, bands, double, dynamic, epilogue, planes, projection, single
 
     name, args = key
-    if name in ("split", "row", "packed"):
+    if name in ("split", "parallel", "row", "packed"):
         m, k, batch = args
+        if name == "parallel":
+            return projection.row_program(k, m, packed=True), epilogue.parallel_program(k, m, 20)
         if name == "split":
             return projection.split_program(k, m), epilogue.split_epilogue(k, m, 20)
         return projection.row_program(k, m, packed=name == "packed"), epilogue.epilogue_program(k, m, 20, batch)
@@ -46,8 +48,12 @@ def _programs(key: Key):
 class MegaMHC(AscendTileLangJitKernel[Key]):
     """Compile explicit mixed PrimFuncs once per worker and per schedule."""
 
+    def __init__(self, *, is_pr: bool = False):
+        super().__init__()
+        self.is_pr = is_pr
+
     def get_warmup_keys(self, sizes):
-        return sorted({(p.kernel, p.args) for t in sizes if (p := select(t)) is not None})
+        return sorted({(p.kernel, p.args) for t in sizes if (p := select(t, is_pr=self.is_pr)) is not None})
 
     def warmup_inputs(self, key):
         return {}
@@ -72,7 +78,8 @@ class MegaMHC(AscendTileLangJitKernel[Key]):
 
 @cache
 def kernel(device: torch.device):
-    return MegaMHC()
+    name = torch.npu.get_device_name(device.index).upper().replace(" ", "")
+    return MegaMHC(is_pr=name.startswith(("ASCEND950PR", "950PR")))
 
 
 def workspace(device):
@@ -95,7 +102,7 @@ def launch(plan, programs, x, residual, post, comb, weight, packed, scale, base,
     new_comb = comb.new_empty((rows, 4, 4))
     output = x.new_empty((rows, 4096))
     destination = new_residual.view(plan.planes, -1, 4, 4096) if plan.planes > 1 else new_residual
-    fn = packed if plan.kernel == "packed" else weight
+    fn = packed if plan.kernel in ("parallel", "packed") else weight
     inputs = x, residual, post.view(tokens, 4), comb, fn, destination
     ep = scale, base, gamma, new_post.view(rows, 4), new_comb, output, norm_eps, rms_eps, hc_eps, 2.0, hc_eps
     if len(programs) == 2:
@@ -166,8 +173,9 @@ def _mega_mhc(
     hc_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Keep dynamic T dispatch inside a single opaque graph node."""
-    plan = select(x.shape[0])
-    programs = kernel(x.device).executor(plan) if plan is not None else None
+    owner = kernel(x.device)
+    plan = select(x.shape[0], is_pr=owner.is_pr)
+    programs = owner.executor(plan) if plan is not None else None
     if programs is not None:
         if eligible(x, residual, post, comb, scale, base):
             logger.info_once("Running TileLang megaMHC for GLM-5.3-Flash")

@@ -28,12 +28,30 @@ Requires the A5 TileLang image, 32 Cube cores, contiguous local NPU inputs,
 four streams, post multiplier 2 and 20 Sinkhorn iterations. The decoder
 preserves the native dense norm-quant path, initial Pre and final Post.
 LoRA and unsupported model layouts retain the original implementation.
-There are no performance claims for 950PR.
+Performance depends on the local token count and graph capture sizes.
 
 ## Origin and Differences
 
 The [schedule](../mega_mhc/schedule.py) uses the local T after sequence sharding.
-Rows 1 through 288 share split-K or row projections and an epilogue.
+Rows 1 through 288 use a projection kernel and an epilogue.
+On 32-Cube Ascend 950PR devices, the projection for up to 60 rows
+reads the existing packed BF16 weights
+and splits the hidden dimension across four Cube blocks per row tile.
+Each block uses two vector producers and FP32 partial sums. Row tiles
+have height four up to 24 tokens and eight through 60 tokens.
+The epilogue assigns one vector block per activation and one additional
+block per group of 16 Sinkhorn matrices. The two groups independently
+read the FP32 projection and RMS partials. At 60 rows all 64 vector cores
+have work. Only valid output rows are stored. Each group of four SIMD
+lanes represents one matrix. Four diagonal registers share an FP32
+reciprocal per lane after the initial softmax. This can change FP32 rounding
+compared with four divisions. All 20 iterations run.
+The intermediate buffers fit the existing persistent workspace.
+Rows 61 through 288 retain the original per-block epilogue.
+On 950PR, the packed projection for 177 through 192 rows uses 12-row tiles and
+two K partitions, keeping the entire grid within 32 Cube blocks.
+Other devices retain the original schedule, including 16 K partitions for
+1 through 24 rows. The same device selection applies during warmup and replay.
 Larger qualified shapes use bounded mixed Cube/Vector programs with statically
 scheduled waves or dynamic planes. Cache misses use fused CANN MegaMhc
 when the plugin exposes the binding and confirms availability for eligible

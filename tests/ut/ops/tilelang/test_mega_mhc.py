@@ -12,28 +12,55 @@ from vllm_ascend.ops.tilelang.mega_mhc.schedule import select
 
 
 class TestMegaMHC(unittest.TestCase):
-    def test_boundaries(self):
+    def test_device_dispatch(self):
+        device = torch.device("cpu", 0)
+        self.addCleanup(mhc.kernel.cache_clear)
+        with patch.object(torch, "npu", create=True) as npu:
+            for name, expected in (("Ascend950PR", True), ("Ascend950DT", False), ("unknown", False)):
+                mhc.kernel.cache_clear()
+                npu.get_device_name.return_value = name
+                owner = mhc.kernel(device)
+                self.assertEqual(owner.is_pr, expected)
+                self.assertEqual(owner.get_warmup_keys([1])[0][0], "parallel" if expected else "split")
+                self.assertIs(mhc.kernel(device), owner)
+
+    def test_dt_dispatch(self):
+        for t in range(1, 289):
+            if t <= 24:
+                self.assertEqual(select(t).kernel, "split")
+            elif t <= 60:
+                self.assertEqual(select(t).args, (12, 4, 1))
+            elif 177 <= t <= 192:
+                self.assertEqual(select(t).args, (9, 1, 3))
+            else:
+                self.assertEqual(select(t), select(t, is_pr=True))
+
+    def test_pr_boundaries(self):
         for size, name, args in (
-            (1, "split", (12, 16, 1)),
-            (24, "split", (12, 16, 1)),
-            (25, "row", (12, 4, 1)),
+            (1, "parallel", (4, 4, 1)),
+            (24, "parallel", (4, 4, 1)),
+            (25, "parallel", (8, 4, 1)),
+            (60, "parallel", (8, 4, 1)),
+            (61, "row", (12, 4, 1)),
             (96, "row", (12, 4, 2)),
             (97, "packed", (11, 2, 2)),
             (176, "packed", (11, 2, 3)),
-            (177, "row", (9, 1, 3)),
+            (177, "packed", (12, 2, 3)),
+            (192, "packed", (12, 2, 3)),
+            (193, "row", (9, 1, 4)),
             (288, "row", (9, 1, 5)),
             (292, "single", (292, 12)),
             (2048, "pulse", (2, 28)),
         ):
             with self.subTest(tokens=size):
-                plan = select(size)
+                plan = select(size, is_pr=True)
                 self.assertEqual((plan.kernel, plan.args), (name, args))
         for size in (0, 289, 16385):
-            self.assertIsNone(select(size))
+            self.assertIsNone(select(size, is_pr=True))
 
     def test_warmup_deduplicates_dynamic_keys(self):
-        keys = mhc.MegaMHC().get_warmup_keys([1, 2, 24, 25, 289, 1808, 1984])
-        self.assertEqual(set(keys), {("split", (12, 16, 1)), ("row", (12, 4, 1)), ("dynamic", (2, 28))})
+        keys = mhc.MegaMHC(is_pr=True).get_warmup_keys([1, 2, 24, 25, 60, 289, 1808, 1984])
+        self.assertEqual(set(keys), {("parallel", (4, 4, 1)), ("parallel", (8, 4, 1)), ("dynamic", (2, 28))})
 
     @patch.object(mhc, "_fused_cann", return_value=None)
     def test_warmup_sizes(self, fused):
@@ -102,7 +129,7 @@ class TestMegaMHC(unittest.TestCase):
 
     def test_fake_and_launch_shapes(self):
         with FakeTensorMode():
-            for t in (6, 128, 292, 1536, 2056, 3072, 16384):
+            for t in (6, 60, 61, 128, 183, 193, 292, 1536, 2056, 3072, 16384):
                 x = torch.empty(t, 4096, dtype=torch.bfloat16)
                 r = x.new_empty(t, 4, 4096)
                 post = torch.empty(t, 4, 1)
@@ -112,11 +139,14 @@ class TestMegaMHC(unittest.TestCase):
                 weights = mhc.prepare_weights(fn, norm)
                 eps = 1e-5, 1e-5, 1e-6
                 expected = mhc.mega_mhc(x, r, post, comb, fn, scale, base, norm, *weights, *eps)
-                plan = select(t)
+                plan = select(t, is_pr=True)
                 stages = (Mock(), Mock()) if t <= 288 else (Mock(),)
                 actual = mhc.launch(plan, stages, x, r, post, comb, *weights[:2], scale, base, weights[2], *eps)
                 for out, ref in zip(actual, expected):
                     self.assertEqual((out.shape, out.dtype), (ref.shape, ref.dtype))
                     self.assertTrue(out.is_contiguous())
+                self.assertIs(stages[0].call_args.args[4], weights[1] if t in (6, 60, 128, 183) else weights[0])
+                if t <= 60:
+                    self.assertEqual(stages[0].call_args.args[7].shape, (t, 8))
                 self.assertEqual(stages[0].call_args.args[5].numel(), (t + plan.extra + plan.tail) * 4 * 4096)
                 self.assertEqual(stages[-1].call_args.args[-5:], (1e-5, 1e-5, 1e-6, 2.0, 1e-6))

@@ -172,11 +172,13 @@ _WAVES = {
 }
 
 
-def select(tokens: int) -> Plan | None:
+def select(tokens: int, *, is_pr: bool = False) -> Plan | None:
     if not 1 <= tokens <= 288:
         return _WAVES.get(tokens)
-    # One vector batch covers 64 rows. The split projection uses a
-    # partition-major RMS workspace, the other plans use row-major RMS.
+    # One AIV per activation plus one per 16 Sinkhorn matrices must fit
+    # in a single wave of 64. Four K partitions keep the projection busy.
+    if is_pr and tokens <= 60:
+        return Plan("parallel", (4 if tokens <= 24 else 8, 4, 1))
     batch = (tokens + 63) // 64
     if tokens <= 24:
         return Plan("split", (12, 16, batch))
@@ -184,4 +186,7 @@ def select(tokens: int) -> Plan | None:
         return Plan("row", (12, 4, batch))
     if tokens <= 176:
         return Plan("packed", (11, 2, batch))
+    # At most 16 row tiles with two K partitions still fit on 32 Cubes.
+    if is_pr and tokens <= 192:
+        return Plan("packed", (12, 2, batch))
     return Plan("row", (9, 1, batch))

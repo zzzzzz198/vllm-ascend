@@ -15,7 +15,40 @@ from vllm_ascend.ops.tilelang.mega_mhc.schedule import select
 
 @pytest.mark.skipif(not HAS_TILELANG, reason="TileLang is required")
 @pytest.mark.parametrize(
-    "tokens", [6, 32, 128, 276, 292, 516, 912, 1024, 1028, 1488, 1536, 1792, 2048, 2056, 3072, 4080, 4096]
+    "tokens",
+    [
+        1,
+        6,
+        16,
+        17,
+        24,
+        25,
+        32,
+        33,
+        49,
+        60,
+        61,
+        128,
+        176,
+        177,
+        183,
+        192,
+        193,
+        276,
+        292,
+        516,
+        912,
+        1024,
+        1028,
+        1488,
+        1536,
+        1792,
+        2048,
+        2056,
+        3072,
+        4080,
+        4096,
+    ],
 )
 def test_mega_mhc(tokens):
     device = torch.device("npu", torch.npu.current_device())
@@ -51,7 +84,7 @@ def test_mega_mhc(tokens):
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
-        plan = select(tokens)
+        plan = select(tokens, is_pr=kernel(device).is_pr)
         kernel(device).compile((plan.kernel, plan.args))
         check(mega_mhc(*args))
         assert (plan.kernel, plan.args) in kernel(device)._compiled_cache

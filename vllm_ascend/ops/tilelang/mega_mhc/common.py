@@ -6,7 +6,7 @@ from .projection import HC_MULT, HIDDEN_SIZE, REDUCTION_SIZE
 
 
 @T.macro
-def normalize(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters):
+def normalize_impl(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters, share_inverse):
     # The original binary tree adds lanes (0,1) and (2,3) before merging.
     # XOR swaps sibling terms or swaps those pairs without regrouping the sums.
     # d = row xor column. A lane in register d holds one matrix element.
@@ -31,11 +31,22 @@ def normalize(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_it
                     values[d] = T.simd.vselr(values[d], rotations[d - 1])
                 axis_sum = T.simd.vadd(T.simd.vadd(values[0], values[1]), T.simd.vadd(values[2], values[3]))
                 denom = T.simd.vadds(axis_sum, sinkhorn_eps)
-                for d in T.Unroll(HC_MULT):
-                    values[d] = T.simd.vdiv(values[d], denom, precision="ftz_true")
+                if share_inverse:
+                    # Four diagonal registers use the same per-lane denominator.
+                    inv = T.simd.vdiv(T.simd.vdup(T.float32(1), "float32"), denom, precision="ftz_true")
+                    for d in T.Unroll(HC_MULT):
+                        values[d] = T.simd.vmul(values[d], inv)
+                else:
+                    for d in T.Unroll(HC_MULT):
+                        values[d] = T.simd.vdiv(values[d], denom, precision="ftz_true")
             for d in T.Unroll(HC_MULT):
                 T.simd.vsts(sink_output[d, 0], values[d])
             T.simd.mem_bar("VST_VLD")
+
+
+@T.macro
+def normalize(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters):
+    normalize_impl(sink_values, sink_output, shift_indices, sinkhorn_eps, sinkhorn_iters, False)
 
 
 @T.macro

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tilelang.ascend.language as T
 
-from .common import normalize
+from .common import normalize, normalize_impl
 from .projection import HC_MULT, HIDDEN_SIZE, PROJECTION_COLS, PROJECTION_ROWS, REDUCTION_SIZE
 
 
@@ -218,6 +218,100 @@ def split_epilogue(k_grid: int, m_tile: int, sinkhorn_iters: int):
                             T.simd.vsts(comb[i, 0], sink_rows[i])
                         T.simd.mem_bar("VST_VLD")
                 T.copy(comb[:, :HC_MULT], new_comb_res_mix[token, :, :])
+
+    return main
+
+
+def parallel_program(k_grid: int, m_tile: int, sinkhorn_iters: int):
+    """Compute activations and Sinkhorn independently from the same projection partials."""
+    if k_grid != 4 or sinkhorn_iters != 20:
+        raise ValueError("Parallel megaMHC requires four K partitions and 20 Sinkhorn iterations")
+    M_TILE = m_tile
+    rows = T.dynamic("rows")
+
+    @T.prim_func
+    def main(
+        new_residual: T.Tensor((rows, HC_MULT, HIDDEN_SIZE), "bfloat16"),
+        partial_mm: T.Tensor((k_grid, T.ceildiv(rows, M_TILE) * M_TILE, PROJECTION_COLS), "float32"),
+        partial_rms: T.Tensor((rows, k_grid * 2), "float32"),
+        mix_scales: T.Tensor((3,), "float32"),
+        mix_bases: T.Tensor((PROJECTION_ROWS,), "float32"),
+        norm_weight: T.Tensor((HIDDEN_SIZE,), "float32"),
+        new_post_mix: T.Tensor((rows, HC_MULT), "float32"),
+        new_comb_res_mix: T.Tensor((rows, HC_MULT, HC_MULT), "float32"),
+        y: T.Tensor((rows, HIDDEN_SIZE), "bfloat16"),
+        rms_norm_eps: T.float32,
+        hc_norm_eps: T.float32,
+        hc_pre_eps: T.float32,
+        hc_post_scale: T.float32,
+        sinkhorn_eps: T.float32,
+    ):
+        # A vector block owns one activation row. Spare blocks process the
+        # 4 x 4 matrices in groups of 16, one 4-lane group per token.
+        with T.Kernel(rows + T.ceildiv(rows, 16)) as block:
+            scales = T.alloc_shared((3,), "float32")
+            bases = T.alloc_shared((PROJECTION_ROWS,), "float32")
+            parts = T.alloc_shared((4, 16, PROJECTION_COLS), "float32")
+            rms_parts = T.alloc_shared((16, 8), "float32")
+            inverses = T.alloc_shared((16,), "float32")
+            pre = T.alloc_shared((1, HC_MULT), "float32")
+            post = T.alloc_shared((1, HC_MULT), "float32")
+            comb = T.alloc_shared((HC_MULT, 64), "float32")
+            shift_indices = T.alloc_shared((3, 64), "uint32")
+            x2 = T.alloc_shared((2, HC_MULT, HIDDEN_SIZE), "bfloat16")
+            h_in = T.alloc_shared((1, HIDDEN_SIZE), "bfloat16")
+            gamma = T.alloc_shared((HIDDEN_SIZE,), "float32")
+            T.copy(mix_scales, scales)
+            T.copy(mix_bases, bases)
+            if block < rows:
+                T.copy(norm_weight, gamma)
+                T.copy(new_residual[block, :, :], x2[0, :, :])
+                for k in T.Unroll(4):
+                    T.copy(partial_mm[k, block, :8], parts[k, 0, :8])
+                T.copy(partial_rms[block, :], rms_parts[0, :])
+                with T.SimtVF(threads=128):
+                    for n in T.Parallel(HC_MULT):
+                        a = rms_parts[0, 0] + rms_parts[0, 1] + rms_parts[0, 2] + rms_parts[0, 3]
+                        b = a + rms_parts[0, 4] + rms_parts[0, 5] + rms_parts[0, 6] + rms_parts[0, 7]
+                        inv = T.rsqrt(b / REDUCTION_SIZE + hc_norm_eps)
+                        u = parts[0, 0, n] + parts[1, 0, n] + parts[2, 0, n] + parts[3, 0, n]
+                        v = parts[0, 0, n + 4] + parts[1, 0, n + 4] + parts[2, 0, n + 4] + parts[3, 0, n + 4]
+                        pre[0, n] = 1.0 / (1.0 + T.exp(-(u * inv * scales[0] + bases[n]))) + hc_pre_eps
+                        post[0, n] = hc_post_scale / (1.0 + T.exp(-(v * inv * scales[1] + bases[n + 4])))
+                    T.sync_threads()
+                T.copy(post[0, :], new_post_mix[block, :])
+                _emit_row(0, block, 1, k_grid, new_residual, x2, pre, h_in, gamma, rms_norm_eps)
+                T.copy(h_in[0, :], y[block, :])
+            else:
+                first = (block - rows) * 16
+                valid = T.min(16, rows - first)
+                for k in T.Unroll(4):
+                    T.copy(partial_mm[k, first : first + valid, :], parts[k, :valid, :])
+                T.copy(partial_rms[first : first + valid, :], rms_parts[:valid, :])
+                with T.SimtVF(threads=256):
+                    for lane in T.Parallel(64):
+                        shift_indices[0, lane] = lane // 2 * 2 + (lane + 1) % 2
+                        shift_indices[1, lane] = lane // 4 * 4 + (lane + 2) % 4
+                        shift_indices[2, lane] = lane // 4 * 4 + 3 - lane % 4
+                    for r in T.Parallel(16):
+                        if r < valid:
+                            a = rms_parts[r, 0] + rms_parts[r, 1] + rms_parts[r, 2] + rms_parts[r, 3]
+                            b = a + rms_parts[r, 4] + rms_parts[r, 5] + rms_parts[r, 6] + rms_parts[r, 7]
+                            inverses[r] = T.rsqrt(b / REDUCTION_SIZE + hc_norm_eps)
+                    T.sync_threads()
+                    for r, i, j in T.Parallel(16, HC_MULT, HC_MULT):
+                        if r < valid:
+                            q = 2 * HC_MULT + i * HC_MULT + j
+                            logit = parts[0, r, q] + parts[1, r, q] + parts[2, r, q] + parts[3, r, q]
+                            diag = (i + j) % 2 + ((i // 2 + j // 2) % 2) * 2
+                            comb[diag, r * HC_MULT + i] = logit * inverses[r] * scales[2] + bases[q]
+                    T.sync_threads()
+                normalize_impl(comb, comb, shift_indices, sinkhorn_eps, sinkhorn_iters, True)
+                with T.SimtVF(threads=256):
+                    for r, i, j in T.Parallel(16, HC_MULT, HC_MULT):
+                        if r < valid:
+                            diag = (i + j) % 2 + ((i // 2 + j // 2) % 2) * 2
+                            new_comb_res_mix[first + r, i, j] = comb[diag, r * HC_MULT + j]
 
     return main
 
