@@ -12,6 +12,8 @@ import argparse
 import inspect
 import json
 import os
+import statistics
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -127,6 +129,26 @@ def compare(actual, reference):
     )
 
 
+def latency_ms(fn, repeats, group):
+    """Median of three warmed batches, taking the slowest EP rank in each."""
+    for _ in range(5):
+        fn()
+    samples = []
+    for _ in range(3):
+        torch.npu.synchronize()
+        dist.barrier(group=group.cpu_group)
+        start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+        start.record()
+        for _ in range(repeats):
+            fn()
+        end.record()
+        end.synchronize()
+        elapsed = torch.tensor([start.elapsed_time(end) / repeats], device="npu")
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX, group=group.device_group)
+        samples.append(elapsed.item())
+    return statistics.median(samples)
+
+
 def run(args, rank):
     group = SimpleNamespace(device_group=dist.new_group(backend="hccl"), cpu_group=dist.new_group(backend="gloo"))
     cann_group = dist.new_group(backend="hccl")
@@ -143,6 +165,8 @@ def run(args, rank):
         dispatch_quant_mode=4,
         dispatch_quant_out_dtype=24,
     )
+    if rank == 0:
+        print(json.dumps({"runtime": dg.load_deepgemm().__file__, "tokens": args.tokens, "capacity": args.capacity}))
     passed = True
     for seed, case in enumerate(CASES):
         torch.npu.manual_seed(3181 + rank + seed * 100)
@@ -167,6 +191,11 @@ def run(args, rank):
         actual = experts.apply(layer, x[:n], probs[:n], routed[:n]).routed_out
         ref, _ = mega(x, ids, probs, *weights, buffer, **kwargs)
         metrics = compare(actual, ref[:n])
+        if case == "random" and args.repeats:
+            metrics["deepgemm_ms"] = latency_ms(partial(experts.apply, layer, x, probs, routed), args.repeats, group)
+            metrics["cann_ms"] = latency_ms(
+                partial(mega, x, ids, probs, *weights, buffer, **kwargs), args.repeats, group
+            )
         name = f"{case}-{args.tokens}-{args.capacity}-rank{rank}.pt"
         if args.save_dir:
             torch.save(actual.cpu(), args.save_dir / name)
@@ -187,6 +216,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokens", type=int, default=16)
     parser.add_argument("--capacity", type=int, default=32768)
+    parser.add_argument("--repeats", type=int, default=0, help="Time the random case when positive")
     parser.add_argument("--threshold", type=float, default=0.01)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--save-dir", type=Path)
@@ -194,6 +224,8 @@ def main():
     args = parser.parse_args()
     if int(os.environ["WORLD_SIZE"]) != EP or not 0 < args.tokens <= args.capacity:
         parser.error("Need EP8 and 0 < tokens <= capacity")
+    if args.repeats < 0:
+        parser.error("--repeats must be nonnegative")
     if args.compare_dir:
         for case in CASES:
             for rank in range(EP):
